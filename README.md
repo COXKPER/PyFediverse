@@ -24,13 +24,16 @@ Lua feed algorithms (UGC), and an admin panel.
 ## Quick start
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
 cp .env.example .env          # then edit SITENAME, FEDIWEB, JWT_PRIVATE_TOKEN
-.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+./listen.sh                   # creates .venv + installs deps on first run
 ```
 
-Open http://localhost:8000
+Open http://localhost:8000. Pass `--reload` for auto-restart on file changes, or
+override `HOST` / `PORT`:
+
+```bash
+PORT=9000 ./listen.sh --reload
+```
 
 ## Configuration (`.env`)
 
