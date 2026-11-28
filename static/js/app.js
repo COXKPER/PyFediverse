@@ -8,10 +8,14 @@ let uploadedMedia = [];
 let authMode = 'login';
 let reportTarget = { postId: null, userId: null };
 let shareTargetId = null;
-let feedState = { view: 'public', category: '', replies: 'exclude', offset: 0, loading: false, done: false };
+let feedState = { view: 'public', category: '', algoId: null, replies: 'exclude', offset: 0, loading: false, done: false };
 let siteCategories = ['general', 'gaming', 'tech', 'music', 'art', 'news', 'sports', 'food', 'science', 'nsfw'];
+let siteAlgorithms = [];
 const REPLY_FILTER_KEY = 'fedi_hide_replies';
-const CACHE_NAME = 'pyfed-v1';
+const API_CACHE_PREFIX = 'pyfed:api:';
+const API_CACHE_TTL = 60 * 1000;
+const REVALIDATE_AFTER = 15 * 1000;
+let localCacheDisabled = false;
 
 const QUICK_EMOJIS = ['😀','😂','🥰','🥳','🤔','🔥','✨','🚀','🌐','💜','👍','🙌','🎉','👀','💯','☕','🌈','🐾'];
 
@@ -51,10 +55,74 @@ async function apiFetch(url, options = {}) {
   if (!(options.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
+  const method = (options.method || 'GET').toUpperCase();
+  const cacheKey = `${API_CACHE_PREFIX}${currentUser?.id || 'anon'}:${url}`;
+  const cacheable = method === 'GET' && !options.noCache &&
+    CACHEABLE_PREFIXES.some(p => url.startsWith(p));
+  if (cacheable) {
+    const hit = readApiCache(cacheKey);
+    if (hit) {
+      // Stale-while-revalidate: answer instantly, refresh the mirror in the
+      // background, but only once the entry is older than a few seconds.
+      if (Date.now() - hit.at > REVALIDATE_AFTER) revalidate(cacheKey, url, headers);
+      return hit.value;
+    }
+  }
   const res = await fetch(url, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `Error ${res.status}`);
+  if (cacheable) writeApiCache(cacheKey, data);
+  // Any write can change feeds or algorithm lists; drop mirrors so reads are fresh.
+  if (method !== 'GET') clearApiCache();
   return data;
+}
+
+// Public GET responses are mirrored in localStorage so revisiting a feed or
+// profile costs no network round-trip. Keys are scoped per user and expire fast.
+const CACHEABLE_PREFIXES = ['/api/instance', '/api/timelines/', '/api/algorithms', '/api/appearance'];
+
+function readApiCache(key) {
+  try {
+    if (localCacheDisabled) return null;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const entry = JSON.parse(raw);
+    if (Date.now() - entry.at > API_CACHE_TTL) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function writeApiCache(key, value) {
+  // After a Settings purge, stay cold until the reload re-registers the worker.
+  if (localCacheDisabled) return;
+  try {
+    localStorage.setItem(key, JSON.stringify({ at: Date.now(), value }));
+  } catch {
+    // Quota exceeded: drop stale entries and try once more.
+    Object.keys(localStorage)
+      .filter(k => k.startsWith(API_CACHE_PREFIX))
+      .forEach(k => localStorage.removeItem(k));
+    try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), value })); } catch {}
+  }
+}
+
+function clearApiCache() {
+  Object.keys(localStorage)
+    .filter(k => k.startsWith(API_CACHE_PREFIX))
+    .forEach(k => localStorage.removeItem(k));
+}
+
+function revalidate(cacheKey, url, headers) {
+  if (localCacheDisabled) return;
+  fetch(url, { headers })
+    .then(res => (res.ok ? res.json() : null))
+    .then(data => { if (data) writeApiCache(cacheKey, data); })
+    .catch(() => {});
 }
 
 // --- Theme & Mobile Hamburger Drawer ---
@@ -100,6 +168,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
   updateAuthUI();
+  await loadSiteAlgorithms();
   await navTo('public');
   parseTwemoji(document.body);
 });
@@ -107,6 +176,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
   navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  // A bumped CACHE_VERSION wipes old assets, so pull a fresh page once idle.
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (event.data !== 'NEW_VERSION') return;
+    const busy = document.activeElement?.matches('input, textarea');
+    if (busy) return showToast('Update ready — reload to apply 🚀');
+    showToast('New version loaded 🚀');
+    setTimeout(() => window.location.reload(), 800);
+  });
 }
 
 async function loadInstanceStats() {
@@ -119,6 +196,15 @@ async function loadInstanceStats() {
     }
     if (Array.isArray(info.categories) && info.categories.length) siteCategories = info.categories;
     if (info.appearance) applyAppearance(info.appearance);
+  } catch {}
+}
+
+// Algorithms with is_public are offered as extra feed tabs next to the categories.
+async function loadSiteAlgorithms() {
+  try {
+    const algos = await apiFetch('/api/algorithms');
+    siteAlgorithms = algos.filter(a => a.is_public);
+    if (feedState.view === 'public' || feedState.view === 'home') renderCategoryTabs();
   } catch {}
 }
 
@@ -136,29 +222,32 @@ function applyAppearance(a) {
 
 // --- Local cache helpers ---
 async function cacheUsage() {
-  if (!('caches' in window)) return null;
   let bytes = 0;
-  const names = await caches.keys();
-  for (const name of names) {
-    const cache = await caches.open(name);
-    for (const req of await cache.keys()) {
-      const res = await cache.match(req);
-      if (!res) continue;
-      const buf = await res.clone().arrayBuffer().catch(() => null);
-      if (buf) bytes += buf.byteLength;
+  let entries = 0;
+  if ('caches' in window) {
+    const names = await caches.keys();
+    for (const name of names) {
+      const cache = await caches.open(name);
+      for (const req of await cache.keys()) {
+        const res = await cache.match(req);
+        if (!res) continue;
+        const buf = await res.clone().arrayBuffer().catch(() => null);
+        if (buf) bytes += buf.byteLength;
+      }
     }
+    entries = names.length;
   }
-  return { bytes, entries: names.length };
+  // LocalStorage API mirrors count too: they are what makes revisits instant.
+  Object.keys(localStorage)
+    .filter(k => k.startsWith(API_CACHE_PREFIX))
+    .forEach(k => { bytes += (localStorage.getItem(k) || '').length; entries += 1; });
+  return { bytes, entries };
 }
 
 async function refreshCacheUsage() {
   const label = document.getElementById('cacheUsageLabel');
   if (!label) return;
   const usage = await cacheUsage();
-  if (!usage) {
-    label.textContent = 'Cache storage unavailable';
-    return;
-  }
   const mb = (usage.bytes / (1024 * 1024)).toFixed(2);
   label.textContent = `${mb} MB cached`;
 }
@@ -188,6 +277,8 @@ async function clearLocalCache() {
       const names = await caches.keys();
       await Promise.all(names.map(n => caches.delete(n)));
     }
+    clearApiCache();
+    localCacheDisabled = true;
     showToast('Local cache cleared 🧹 Reload to re-enable offline caching');
     await refreshCacheUsage();
   } catch (e) {
@@ -247,6 +338,7 @@ async function navTo(view) {
     feedState = {
       view,
       category: '',
+      algoId: null,
       replies: view === 'public' ? storedReplyFilter() : 'include',
       offset: 0,
       loading: false,
@@ -271,6 +363,7 @@ async function navTo(view) {
   } else if (view === 'algorithms') {
     titleEl.innerHTML = '<i class="fa-solid fa-code mr-2 text-brand-500"></i>Custom Algorithms (Lua)';
     await loadAlgorithms();
+    await loadSiteAlgorithms();
   } else if (view === 'admin') {
     titleEl.innerHTML = '<i class="fa-solid fa-shield-halved mr-2 text-amber-500"></i>Admin Panel';
     await loadAdminPanel();
@@ -282,7 +375,8 @@ async function navTo(view) {
 const PAGE_SIZE = 20;
 
 function storedReplyFilter() {
-  return localStorage.getItem(REPLY_FILTER_KEY) === '1' ? 'exclude' : 'include';
+  // Replies stay hidden on the public timeline until the visitor opts in.
+  return localStorage.getItem(REPLY_FILTER_KEY) === '0' ? 'include' : 'exclude';
 }
 
 function applyStoredReplyFilter() {
@@ -295,10 +389,21 @@ function renderCategoryTabs() {
   const tabs = [{ key: '', label: 'All', icon: 'fa-layer-group' }].concat(
     siteCategories.map(c => ({ key: c, label: c.charAt(0).toUpperCase() + c.slice(1), icon: categoryIcon(c) }))
   );
-  el.innerHTML = tabs.map(t => `
-    <button onclick="setFeedCategory('${t.key}')" data-cat="${t.key}" class="cat-tab shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-1.5 ${feedState.category === t.key ? 'bg-brand-500 text-white border-brand-500' : 'border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900'}">
+  const algoTabs = siteAlgorithms.map(a => ({
+    algoId: a.id,
+    label: a.name,
+    icon: 'fa-code',
+    title: a.description || 'Custom Lua algorithm',
+  }));
+  const btn = (t, active) => `
+    <button onclick="${t.algoId ? `setFeedAlgorithm(${t.algoId})` : `setFeedCategory('${t.key}')`}" ${t.algoId ? `data-algo="${t.algoId}"` : `data-cat="${t.key}"`} ${t.title ? `title="${escapeHtml(t.title)}"` : ''} class="cat-tab shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-1.5 ${active ? 'bg-brand-500 text-white border-brand-500' : 'border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900'}">
       <i class="fa-solid ${t.icon}"></i>${escapeHtml(t.label)}
-    </button>`).join('');
+    </button>`;
+  el.innerHTML = tabs.map(t => btn(t, !feedState.algoId && feedState.category === t.key)).join('')
+    + (algoTabs.length
+      ? `<span class="shrink-0 w-px self-stretch bg-neutral-200 dark:bg-neutral-800 mx-1"></span>`
+        + algoTabs.map(t => btn(t, feedState.algoId === t.algoId)).join('')
+      : '');
 }
 
 function categoryIcon(c) {
@@ -318,12 +423,27 @@ function renderReplyFilter() {
     btn.classList.toggle('text-neutral-500', !active);
   });
   const hint = document.getElementById('feedHint');
-  if (hint) hint.textContent = feedState.replies === 'exclude' ? 'Replies hidden' : '';
+  if (hint) {
+    hint.innerHTML = feedState.replies === 'exclude'
+      ? '<i class="fa-solid fa-eye-slash mr-1"></i>Replies hidden'
+      : feedState.replies === 'only'
+        ? '<i class="fa-solid fa-reply mr-1"></i>Replies only'
+        : '<i class="fa-solid fa-eye mr-1"></i>Replies shown';
+  }
 }
 
 function setFeedCategory(cat) {
-  if (feedState.category === cat) return;
+  if (feedState.category === cat && !feedState.algoId) return;
   feedState.category = cat;
+  feedState.algoId = null;
+  renderCategoryTabs();
+  loadFeed(true);
+}
+
+function setFeedAlgorithm(algoId) {
+  if (feedState.algoId === algoId) return;
+  feedState.algoId = algoId;
+  feedState.category = '';
   renderCategoryTabs();
   loadFeed(true);
 }
@@ -331,13 +451,22 @@ function setFeedCategory(cat) {
 function setReplyFilter(mode) {
   feedState.replies = mode;
   if (feedState.view === 'public') {
-    localStorage.setItem(REPLY_FILTER_KEY, mode === 'exclude' ? '1' : '0');
+    // '0' records an explicit opt-in; anything else keeps replies hidden.
+    localStorage.setItem(REPLY_FILTER_KEY, mode === 'include' ? '0' : '1');
   }
   renderReplyFilter();
   loadFeed(true);
 }
 
 function feedEndpoint() {
+  if (feedState.algoId) {
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String(feedState.offset),
+      replies: feedState.replies,
+    });
+    return `/api/timelines/algorithm/${feedState.algoId}?${params.toString()}`;
+  }
   const base = feedState.view === 'home' ? '/api/timelines/home' : '/api/timelines/public';
   const params = new URLSearchParams({
     limit: String(PAGE_SIZE),
@@ -430,6 +559,7 @@ function initInfiniteScroll() {
 }
 
 async function refreshCurrentView() {
+  clearApiCache();
   if (currentView === 'profile' && currentProfileUser) {
     await openProfile(currentProfileUser);
   } else {
@@ -509,7 +639,7 @@ function renderPostCard(p) {
                 <i class="${p.liked ? 'fa-solid' : 'fa-regular'} fa-heart"></i><span id="like-cnt-${p.id}">${p.likes_count}</span>
               </button>
               <button onclick="openShareModal(${p.id})" class="flex items-center gap-1.5 hover:text-brand-500 transition" title="Share">
-                <i class="fa-solid fa-share-nodes"></i>
+                <i class="fa-solid fa-share-nodes"></i><span>Share</span>
               </button>
               <button onclick="openThread(${p.id})" class="hover:text-brand-500 transition">Thread</button>
             </div>
@@ -611,14 +741,26 @@ function clearReply() {
 async function openThread(postId) {
   currentView = 'thread';
   document.getElementById('viewTitle').textContent = '💬 Thread';
+  document.getElementById('feedTabs').classList.add('hidden');
   const container = document.getElementById('mainContent');
   try {
     const data = await apiFetch(`/api/posts/${postId}`);
-    let html = renderPostCard(data);
+    // Original post pinned above the reply list, matching the feed's
+    // "Original Posts" ordering so a thread reads top-down.
+    let html = `<div class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 px-1">
+        <i class="fa-solid fa-thumbtack text-brand-500"></i>Original Post
+      </div>`;
+    html += renderPostCard(data);
+    html += `<div class="flex items-center justify-between gap-2 px-1 pt-2">
+        <span class="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+          <i class="fa-solid fa-comments mr-1 text-brand-500"></i>Replies (${(data.replies || []).length})
+        </span>
+        <button onclick="openThread(${postId})" class="text-xs text-brand-500 hover:underline"><i class="fa-solid fa-rotate-right mr-1"></i>Refresh</button>
+      </div>`;
     if (data.replies && data.replies.length) {
-      html += `<div class="pl-6 border-l-2 border-brand-500/30 space-y-3 mt-3">${data.replies.map(renderPostCard).join('')}</div>`;
+      html += `<div class="pl-4 sm:pl-6 border-l-2 border-brand-500/30 space-y-3">${data.replies.map(renderPostCard).join('')}</div>`;
     } else {
-      html += `<div class="text-center py-6 text-xs text-slate-400">No replies yet.</div>`;
+      html += `<div class="text-center py-6 text-xs text-slate-400">No replies yet. Be the first to reply.</div>`;
     }
     container.innerHTML = html;
     parseTwemoji(container);
@@ -1040,8 +1182,6 @@ function openShareModal(postId) {
   delete modal.dataset.remoteUrl;
   const url = postUrl(postId);
   document.getElementById('shareUrlInput').value = url;
-  const nativeBtn = document.getElementById('shareNativeBtn');
-  if (nativeBtn) nativeBtn.classList.toggle('hidden', !navigator.share);
   modal.classList.remove('hidden');
   parseTwemoji(modal);
 }
@@ -1072,6 +1212,7 @@ async function shareCopyLink() {
 }
 
 async function shareNative() {
+  if (!navigator.share) return shareCopyLink();
   try {
     await navigator.share({ title: 'Fediverse Post', url: postUrl(shareTargetId) });
     closeShareModal();
@@ -1356,6 +1497,7 @@ async function createAlgorithm() {
     });
     showToast('Lua algorithm published! 🚀');
     await loadAlgorithms();
+    await loadSiteAlgorithms();
   } catch (e) {
     showToast(e.message);
   }

@@ -1006,6 +1006,8 @@ async def delete_algorithm(
 async def algorithm_timeline(
     algo_id: int,
     limit: int = 40,
+    offset: int = 0,
+    replies: str = "exclude",
     current_user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1018,14 +1020,18 @@ async def algorithm_timeline(
     algo.uses_count = (algo.uses_count or 0) + 1
     await db.commit()
 
+    stmt = (
+        select(Post)
+        .options(selectinload(Post.author))
+        .where(Post.visibility == "public")
+        .order_by(desc(Post.created_at))
+    )
+    if replies == "exclude":
+        stmt = stmt.where(Post.in_reply_to_id.is_(None))
+    elif replies == "only":
+        stmt = stmt.where(Post.in_reply_to_id.is_not(None))
     posts = (
-        await db.execute(
-            select(Post)
-            .options(selectinload(Post.author))
-            .where(Post.visibility == "public")
-            .order_by(desc(Post.created_at))
-            .limit(min(limit, 100))
-        )
+        await db.execute(stmt.offset(offset).limit(min(limit, 100)))
     ).scalars().all()
     serialized = [await serialize_post(p, current_user, db) for p in posts]
     return rank_posts_with_lua(serialized, algo.lua_code)

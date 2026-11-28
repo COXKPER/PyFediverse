@@ -1,6 +1,6 @@
-// PyFediverse service worker — version-bumped caching for static assets and media.
-// Bump CACHE_VERSION to invalidate everything on the next page load.
-const CACHE_VERSION = 'pyfed-v2';
+// PyFediverse service worker — version-bumped caching for static assets, media and feeds.
+// Bump CACHE_VERSION to invalidate everything; open tabs then refresh themselves.
+const CACHE_VERSION = 'pyfed-v3';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const MEDIA_CACHE = `${CACHE_VERSION}-media`;
 const FEED_CACHE = `${CACHE_VERSION}-feed`;
@@ -27,6 +27,9 @@ self.addEventListener('activate', event => {
           .map(key => caches.delete(key))
       )
     ).then(() => self.clients.claim())
+      // A new CACHE_VERSION means stale assets are gone: tell open tabs to reload.
+      .then(() => self.clients.matchAll({ type: 'window' }))
+      .then(clients => clients.forEach(c => c.postMessage('NEW_VERSION')))
   );
 });
 
@@ -40,10 +43,13 @@ self.addEventListener('fetch', event => {
   // Never intercept auth or mutation endpoints.
   if (url.pathname.startsWith('/api/auth') || url.pathname.startsWith('/api/admin')) return;
 
+  // Range requests (video scrubbing) must hit the network; a cached 206 is unusable.
+  if (request.headers.has('range')) return;
+
   const isStatic = url.pathname.startsWith('/static/');
   const isMedia = url.pathname.startsWith('/static/uploads/') ||
     url.pathname.startsWith('/proxy/image') ||
-    /\.(png|jpe?g|gif|webp|svg|mp4|webm|mp3|ogg)$/i.test(url.pathname);
+    /\.(png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|ogg)$/i.test(url.pathname);
   const isFeed = url.pathname.startsWith('/api/timelines/') || url.pathname.startsWith('/api/instance');
 
   if (isMedia) {
