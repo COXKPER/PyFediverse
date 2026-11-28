@@ -1,0 +1,109 @@
+// PyFediverse service worker — version-bumped caching for static assets and media.
+// Bump CACHE_VERSION to invalidate everything on the next page load.
+const CACHE_VERSION = 'pyfed-v2';
+const STATIC_CACHE = `${CACHE_VERSION}-static`;
+const MEDIA_CACHE = `${CACHE_VERSION}-media`;
+const FEED_CACHE = `${CACHE_VERSION}-feed`;
+
+const PRECACHE = [
+  '/',
+  '/static/js/app.js',
+  '/static/default-avatar.svg',
+];
+
+self.addEventListener('install', event => {
+  event.waitUntil(
+    caches.open(STATIC_CACHE).then(cache => cache.addAll(PRECACHE)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil(
+    caches.keys().then(keys =>
+      Promise.all(
+        keys
+          .filter(key => !key.startsWith(CACHE_VERSION))
+          .map(key => caches.delete(key))
+      )
+    ).then(() => self.clients.claim())
+  );
+});
+
+// Cache-first for immutable static assets and media; network-first for API/timeline data.
+self.addEventListener('fetch', event => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+
+  const url = new URL(request.url);
+
+  // Never intercept auth or mutation endpoints.
+  if (url.pathname.startsWith('/api/auth') || url.pathname.startsWith('/api/admin')) return;
+
+  const isStatic = url.pathname.startsWith('/static/');
+  const isMedia = url.pathname.startsWith('/static/uploads/') ||
+    url.pathname.startsWith('/proxy/image') ||
+    /\.(png|jpe?g|gif|webp|svg|mp4|webm|mp3|ogg)$/i.test(url.pathname);
+  const isFeed = url.pathname.startsWith('/api/timelines/') || url.pathname.startsWith('/api/instance');
+
+  if (isMedia) {
+    event.respondWith(cacheFirst(request, MEDIA_CACHE));
+    return;
+  }
+  if (isStatic) {
+    event.respondWith(cacheFirst(request, STATIC_CACHE));
+    return;
+  }
+  if (isFeed) {
+    event.respondWith(networkFirst(request, FEED_CACHE, 3000));
+  }
+});
+
+// Set when the page asks for a purge; stops this worker repopulating caches
+// until the next reload installs a fresh worker.
+let cachingDisabled = false;
+
+async function cacheFirst(request, cacheName) {
+  if (cachingDisabled) return fetch(request);
+  const cache = await caches.open(cacheName);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  try {
+    const response = await fetch(request);
+    if (response.ok && !cachingDisabled) cache.put(request, response.clone());
+    return response;
+  } catch (err) {
+    return cached || Response.error();
+  }
+}
+
+async function networkFirst(request, cacheName, timeoutMs) {
+  if (cachingDisabled) return fetch(request);
+  const cache = await caches.open(cacheName);
+  try {
+    const response = await Promise.race([
+      fetch(request),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs)),
+    ]);
+    if (response.ok && !cachingDisabled) cache.put(request, response.clone());
+    return response;
+  } catch (err) {
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    return new Response(JSON.stringify({ detail: 'Offline and no cached copy available' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+}
+
+// Allow the Settings panel to purge caches without unregistering.
+self.addEventListener('message', event => {
+  if (event.data === 'CLEAR_CACHES') {
+    cachingDisabled = true;
+    event.waitUntil(
+      caches.keys().then(keys => Promise.all(keys.map(key => caches.delete(key))))
+        .then(() => event.source && event.source.postMessage('CACHES_CLEARED'))
+    );
+  }
+});

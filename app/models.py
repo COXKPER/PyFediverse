@@ -16,6 +16,8 @@ class User(Base):
     header_url = Column(String(512), default="")
     is_admin = Column(Boolean, default=False)
     is_banned = Column(Boolean, default=False)
+    is_remote = Column(Boolean, default=False)
+    remote_domain = Column(String(256), default="")
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     # ActivityPub fields
     public_key = Column(Text, default="")
@@ -39,6 +41,7 @@ class Post(Base):
     content = Column(Text, nullable=False)
     content_warning = Column(String(256), default="")
     visibility = Column(String(20), default="public")  # public, unlisted, followers, direct
+    category = Column(String(32), default="general", index=True)
     in_reply_to_id = Column(Integer, ForeignKey("posts.id"), nullable=True)
     ap_id = Column(String(512), default="", index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
@@ -141,3 +144,9 @@ class BlockedDomain(Base):
     domain = Column(String(256), unique=True, nullable=False, index=True)
     reason = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+class Setting(Base):
+    __tablename__ = "settings"
+    key = Column(String(64), primary_key=True)
+    value = Column(Text, default="")
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)

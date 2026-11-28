@@ -8,18 +8,46 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" />
   <script src="https://cdn.jsdelivr.net/npm/@twemoji/api@latest/dist/twemoji.min.js" crossorigin="anonymous"></script>
   <script>
+    // Admin-configured colours, injected before Tailwind so brand-* utilities follow them.
+    (function () {
+      const root = document.documentElement;
+      const stored = JSON.parse(localStorage.getItem('fedi_appearance') || 'null');
+      if (stored) {
+        root.style.setProperty('--brand-500', stored.brand_500);
+        root.style.setProperty('--brand-600', stored.brand_600);
+        root.style.setProperty('--brand-700', stored.brand_700);
+        root.style.setProperty('--bg-light', stored.bg_light);
+        root.style.setProperty('--bg-dark', stored.bg_dark);
+      }
+    })();
     tailwind.config = {
       darkMode: 'class',
       theme: {
         extend: {
           colors: {
-            brand: { 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca' }
+            brand: {
+              500: 'var(--brand-500, #6366f1)',
+              600: 'var(--brand-600, #4f46e5)',
+              700: 'var(--brand-700, #4338ca)'
+            }
           }
         }
       }
     };
   </script>
   <style>
+    :root {
+      --brand-500: #6366f1;
+      --brand-600: #4f46e5;
+      --brand-700: #4338ca;
+      --bg-light: #ffffff;
+      --bg-dark: #000000;
+    }
+    /* Higher specificity than Tailwind's generated utilities so admin colours win
+       even though the CDN injects its stylesheet after this block. */
+    html body .bg-\[\#ffffff\] { background-color: var(--bg-light); }
+    html body.dark .dark\:bg-\[\#000000\],
+    html body.dark .bg-\[\#000000\] { background-color: var(--bg-dark); }
     img.emoji {
       height: 1.2em;
       width: 1.2em;
@@ -33,22 +61,20 @@
 </head>
 <body class="bg-[#ffffff] dark:bg-[#000000] text-neutral-900 dark:text-neutral-100 min-h-screen transition-colors">
 
-  <!-- Top Mobile Nav with Hamburger -->
+  <!-- Top Mobile Nav (drawer opens from the Profile button only) -->
   <header class="lg:hidden sticky top-0 z-30 bg-[#ffffff]/90 dark:bg-[#000000]/90 backdrop-blur border-b border-neutral-200 dark:border-neutral-800 px-4 py-3 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <button onclick="toggleMobileMenu()" aria-label="Open menu" class="p-2 -ml-1 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-lg">
-        <i class="fa-solid fa-bars"></i>
-      </button>
-      <a href="/" onclick="navTo('public'); return false;" class="flex items-center gap-2 font-bold text-lg text-brand-500">
-        <i class="fa-solid fa-globe"></i>
-        <span>{{ sitename }}</span>
-      </a>
-    </div>
+    <a href="/" onclick="navTo('public'); return false;" class="flex items-center gap-2 font-bold text-lg text-brand-500">
+      <i class="fa-solid fa-globe"></i>
+      <span>{{ sitename }}</span>
+    </a>
     <div class="flex items-center gap-2">
       <button onclick="toggleTheme()" class="p-2 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-900" title="Toggle theme">
         <i class="fa-solid fa-circle-half-stroke"></i>
       </button>
-      <button id="mobileAuthBtn" onclick="openAuthModal('login')" class="px-3 py-1.5 rounded-lg bg-brand-500 text-white text-sm font-medium">Sign in</button>
+      <!-- Profile button: the only way to open the drawer on mobile -->
+      <button id="mobileProfileBtn" onclick="toggleMobileMenu()" aria-label="Open profile menu" aria-controls="sidebarDrawer" aria-expanded="false" class="p-1 rounded-full border-2 border-brand-500 hover:opacity-80 transition">
+        <img id="mobileProfileAvatar" src="/static/default-avatar.svg" class="w-7 h-7 rounded-full object-cover" alt="Profile menu" />
+      </button>
     </div>
   </header>
 
@@ -112,7 +138,7 @@
             </button>
           </div>
           <div id="userBox" class="hidden space-y-3">
-            <div class="flex items-center gap-3">
+            <div class="flex items-center gap-3 cursor-pointer" onclick="openProfile(currentUser?.username); toggleMobileMenu(false)" title="Open my profile">
               <img id="sideAvatar" src="/static/default-avatar.svg" class="w-10 h-10 rounded-full object-cover border border-neutral-200 dark:border-neutral-800" alt="avatar" />
               <div class="min-w-0 flex-1">
                 <div id="sideDisplayName" class="font-bold text-sm truncate"></div>
@@ -120,6 +146,9 @@
               </div>
             </div>
             <div class="flex gap-2">
+              <button onclick="openSettings(); toggleMobileMenu(false)" class="flex-1 py-1.5 text-xs rounded-lg border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900">
+                <i class="fa-solid fa-gear mr-1"></i>Settings
+              </button>
               <button onclick="openEditProfile(); toggleMobileMenu(false)" class="flex-1 py-1.5 text-xs rounded-lg border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900">
                 <i class="fa-solid fa-pen-to-square mr-1"></i>Edit Profile
               </button>
@@ -160,6 +189,18 @@
             <button type="button" onclick="toggleCW()" class="px-2.5 py-1.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-neutral-500" title="Content Warning">
               <i class="fa-solid fa-triangle-exclamation mr-1"></i>CW
             </button>
+            <select id="postCategory" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
+              <option value="general">General</option>
+              <option value="gaming">Gaming</option>
+              <option value="tech">Tech</option>
+              <option value="music">Music</option>
+              <option value="art">Art</option>
+              <option value="news">News</option>
+              <option value="sports">Sports</option>
+              <option value="food">Food</option>
+              <option value="science">Science</option>
+              <option value="nsfw">NSFW</option>
+            </select>
             <select id="postVisibility" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
               <option value="public">Public</option>
               <option value="unlisted">Unlisted</option>
@@ -185,6 +226,19 @@
         <button onclick="refreshCurrentView()" class="text-xs px-3 py-1.5 rounded-xl bg-[#ffffff] dark:bg-[#000000] border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900">
           <i class="fa-solid fa-rotate-right mr-1"></i>Refresh
         </button>
+      </div>
+
+      <!-- Feed Tabs: categories + replies toggle -->
+      <div id="feedTabs" class="hidden space-y-2">
+        <div id="categoryTabs" class="flex gap-1.5 overflow-x-auto pb-1 -mx-1 px-1"></div>
+        <div class="flex items-center justify-between gap-2 text-xs">
+          <div class="flex gap-1 p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-900">
+            <button onclick="setReplyFilter('exclude')" data-reply-filter="exclude" class="reply-filter-btn px-2.5 py-1 rounded-md">Original Posts</button>
+            <button onclick="setReplyFilter('include')" data-reply-filter="include" class="reply-filter-btn px-2.5 py-1 rounded-md">All</button>
+            <button onclick="setReplyFilter('only')" data-reply-filter="only" class="reply-filter-btn px-2.5 py-1 rounded-md">Replies</button>
+          </div>
+          <span class="text-neutral-400 hidden sm:inline" id="feedHint"></span>
+        </div>
       </div>
 
       <!-- Main Feed / View Container -->
@@ -319,6 +373,148 @@
     </div>
   </div>
 
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-lg w-full p-6 shadow-xl fade-in max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold"><i class="fa-solid fa-gear mr-2 text-brand-500"></i>Settings</h2>
+        <button onclick="closeSettings()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <div class="flex gap-1 mb-4 p-1 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-xs font-semibold">
+        <button onclick="settingsTab('account')" data-settings-tab="account" class="settings-tab flex-1 py-1.5 rounded-lg">Account</button>
+        <button onclick="settingsTab('appearance')" data-settings-tab="appearance" class="settings-tab flex-1 py-1.5 rounded-lg">Appearance</button>
+        <button onclick="settingsTab('federation')" data-settings-tab="federation" class="settings-tab flex-1 py-1.5 rounded-lg">Federation</button>
+        <button onclick="settingsTab('data')" data-settings-tab="data" class="settings-tab flex-1 py-1.5 rounded-lg">Data</button>
+        <button id="settingsAdminTabBtn" onclick="settingsTab('admin')" data-settings-tab="admin" class="settings-tab hidden flex-1 py-1.5 rounded-lg">Site</button>
+      </div>
+
+      <!-- Account -->
+      <section id="settingsAccount" class="space-y-4">
+        <div class="text-xs text-neutral-500">
+          Signed in as <span id="settingsHandle" class="font-mono text-neutral-700 dark:text-neutral-300"></span>
+        </div>
+        <form onsubmit="submitPasswordChange(event)" class="space-y-3">
+          <div>
+            <label class="block text-xs font-medium mb-1">Current password</label>
+            <input id="settingsCurrentPassword" type="password" required autocomplete="current-password" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium mb-1">New password</label>
+            <input id="settingsNewPassword" type="password" required minlength="6" autocomplete="new-password" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium mb-1">Confirm new password</label>
+            <input id="settingsConfirmPassword" type="password" required minlength="6" autocomplete="new-password" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" />
+          </div>
+          <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm">Update Password</button>
+        </form>
+      </section>
+
+      <!-- Appearance -->
+      <section id="settingsAppearance" class="hidden space-y-3">
+        <button onclick="toggleTheme(); settingsTab('appearance')" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <span><i class="fa-solid fa-circle-half-stroke mr-2 text-brand-500"></i>Theme</span>
+          <span id="settingsThemeLabel" class="text-xs text-neutral-500">Dark</span>
+        </button>
+        <div class="px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500">
+          Emoji are rendered as Twemoji across the whole app. Content warnings and media stay opt-in per post.
+        </div>
+      </section>
+
+      <!-- Site colours (admin only) -->
+      <section id="settingsAdmin" class="hidden space-y-3">
+        <p class="text-xs text-neutral-500">Colours apply to every visitor of this instance.</p>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+            <span>Brand</span><input id="colorBrand500" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+          </label>
+          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+            <span>Brand hover</span><input id="colorBrand600" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+          </label>
+          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+            <span>Brand deep</span><input id="colorBrand700" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+          </label>
+          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+            <span>Light bg</span><input id="colorBgLight" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+          </label>
+          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+            <span>Dark bg</span><input id="colorBgDark" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+          </label>
+        </div>
+        <div class="flex gap-2">
+          <button onclick="saveAppearance()" class="flex-1 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">Save Colours</button>
+          <button onclick="resetAppearance()" class="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs">Reset</button>
+        </div>
+      </section>
+
+      <!-- Federation -->
+      <section id="settingsFederation" class="hidden space-y-3">
+        <div>
+          <label class="block text-xs font-medium mb-1">Find people on other servers</label>
+          <div class="flex gap-2">
+            <input id="settingsFediHandle" type="text" placeholder="user@mastodon.social" class="flex-1 px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" onkeydown="if(event.key==='Enter'){event.preventDefault();resolveFediHandle();}" />
+            <button onclick="resolveFediHandle()" class="px-3 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">Find</button>
+          </div>
+          <p class="text-xs text-neutral-500 mt-1">Paste a full handle or actor URL. The account is fetched over ActivityPub and cached locally.</p>
+        </div>
+        <div class="px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500">
+          Keyword search across servers uses the <code class="font-mono">FEDERATION_SEARCH_DOMAINS</code> list in your <code class="font-mono">.env</code>.
+        </div>
+      </section>
+
+      <!-- Data -->
+      <section id="settingsData" class="hidden space-y-3">
+        <button onclick="exportMyData()" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <span><i class="fa-solid fa-download mr-2 text-brand-500"></i>Download my data</span>
+          <span class="text-xs text-neutral-500">JSON</span>
+        </button>
+        <button onclick="logout()" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <span><i class="fa-solid fa-right-from-bracket mr-2 text-neutral-500"></i>Sign out</span>
+        </button>
+        <div class="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+          <p class="text-xs font-semibold">Offline cache</p>
+          <p class="text-xs text-neutral-500">Media and feed pages are cached locally to cut requests. Clear it if you see stale content.</p>
+          <div class="flex items-center justify-between text-xs text-neutral-500">
+            <span id="cacheUsageLabel">Calculating…</span>
+            <button onclick="clearLocalCache()" class="px-3 py-1.5 rounded-lg border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900">Clear Cache</button>
+          </div>
+        </div>
+        <div class="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+          <p class="text-xs font-semibold text-rose-500">Danger zone</p>
+          <p class="text-xs text-neutral-500">Deleting your account removes your posts, follows, likes and boosts. This cannot be undone.</p>
+          <input id="settingsDeletePassword" type="password" placeholder="Confirm with your password" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" />
+          <button onclick="deleteMyAccount()" class="w-full py-2.5 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-semibold text-sm">Delete Account</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Share Modal -->
+  <div id="shareModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this)closeShareModal()">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-sm w-full p-5 shadow-xl fade-in">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="text-base font-bold"><i class="fa-solid fa-share-nodes mr-2 text-brand-500"></i>Share Post</h2>
+        <button onclick="closeShareModal()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <input id="shareUrlInput" type="text" readonly class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-xs font-mono mb-3" />
+      <div class="space-y-2">
+        <button onclick="shareCopyLink()" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <i class="fa-solid fa-link w-4 text-brand-500"></i>Copy Link
+        </button>
+        <button id="shareNativeBtn" onclick="shareNative()" class="hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <i class="fa-solid fa-share w-4 text-brand-500"></i>Share via device
+        </button>
+        <button onclick="shareMastodon()" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <i class="fa-brands fa-mastodon w-4 text-purple-500"></i>Share to Mastodon
+        </button>
+        <button onclick="shareBoost()" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <i class="fa-solid fa-retweet w-4 text-emerald-500"></i>Boost in-app
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Report Modal -->
   <div id="reportModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-md w-full p-6 shadow-xl fade-in">
@@ -363,5 +559,10 @@
   <div id="toast" class="hidden fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-black text-sm font-medium shadow-lg"></div>
 
   <script src="/static/js/app.js"></script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+    }
+  </script>
 </body>
 </html>

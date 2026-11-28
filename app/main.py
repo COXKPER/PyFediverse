@@ -2,7 +2,7 @@ import os
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -41,3 +41,10 @@ async def index(request: Request):
         "index.html",
         {"request": request, "sitename": SITENAME, "site_description": SITE_DESCRIPTION, "fediweb": FEDIWEB, "domain": DOMAIN},
     )
+
+
+@app.get("/sw.js")
+async def service_worker():
+    """Served from the root so its scope covers the whole app."""
+    path = os.path.join(BASE_DIR, "static", "sw.js")
+    return FileResponse(path, media_type="application/javascript", headers={"Cache-Control": "no-cache"})

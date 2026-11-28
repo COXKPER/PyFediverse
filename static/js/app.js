@@ -7,6 +7,11 @@ let replyToPostId = null;
 let uploadedMedia = [];
 let authMode = 'login';
 let reportTarget = { postId: null, userId: null };
+let shareTargetId = null;
+let feedState = { view: 'public', category: '', replies: 'exclude', offset: 0, loading: false, done: false };
+let siteCategories = ['general', 'gaming', 'tech', 'music', 'art', 'news', 'sports', 'food', 'science', 'nsfw'];
+const REPLY_FILTER_KEY = 'fedi_hide_replies';
+const CACHE_NAME = 'pyfed-v1';
 
 const QUICK_EMOJIS = ['😀','😂','🥰','🥳','🤔','🔥','✨','🚀','🌐','💜','👍','🙌','🎉','👀','💯','☕','🌈','🐾'];
 
@@ -69,6 +74,8 @@ function toggleMobileMenu(forceState) {
   const shouldOpen = typeof forceState === 'boolean' ? forceState : isHidden;
   drawer.classList.toggle('hidden', !shouldOpen);
   backdrop.classList.toggle('hidden', !shouldOpen);
+  const btn = document.getElementById('mobileProfileBtn');
+  if (btn) btn.setAttribute('aria-expanded', shouldOpen ? 'true' : 'false');
 }
 
 // --- Init ---
@@ -81,6 +88,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
   await loadInstanceStats();
+  applyStoredReplyFilter();
+  initInfiniteScroll();
+  registerServiceWorker();
   if (token) {
     try {
       currentUser = await apiFetch('/api/auth/me');
@@ -94,6 +104,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   parseTwemoji(document.body);
 });
 
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+}
+
 async function loadInstanceStats() {
   try {
     const info = await apiFetch('/api/instance');
@@ -102,15 +117,90 @@ async function loadInstanceStats() {
     if (info.description) {
       document.getElementById('instanceDescription').textContent = info.description;
     }
+    if (Array.isArray(info.categories) && info.categories.length) siteCategories = info.categories;
+    if (info.appearance) applyAppearance(info.appearance);
   } catch {}
+}
+
+// --- Appearance (admin-configurable colours) ---
+function applyAppearance(a) {
+  if (!a) return;
+  const root = document.documentElement;
+  root.style.setProperty('--brand-500', a.brand_500);
+  root.style.setProperty('--brand-600', a.brand_600);
+  root.style.setProperty('--brand-700', a.brand_700);
+  root.style.setProperty('--bg-light', a.bg_light);
+  root.style.setProperty('--bg-dark', a.bg_dark);
+  try { localStorage.setItem('fedi_appearance', JSON.stringify(a)); } catch {}
+}
+
+// --- Local cache helpers ---
+async function cacheUsage() {
+  if (!('caches' in window)) return null;
+  let bytes = 0;
+  const names = await caches.keys();
+  for (const name of names) {
+    const cache = await caches.open(name);
+    for (const req of await cache.keys()) {
+      const res = await cache.match(req);
+      if (!res) continue;
+      const buf = await res.clone().arrayBuffer().catch(() => null);
+      if (buf) bytes += buf.byteLength;
+    }
+  }
+  return { bytes, entries: names.length };
+}
+
+async function refreshCacheUsage() {
+  const label = document.getElementById('cacheUsageLabel');
+  if (!label) return;
+  const usage = await cacheUsage();
+  if (!usage) {
+    label.textContent = 'Cache storage unavailable';
+    return;
+  }
+  const mb = (usage.bytes / (1024 * 1024)).toFixed(2);
+  label.textContent = `${mb} MB cached`;
+}
+
+async function clearLocalCache() {
+  try {
+    // A live worker keeps serving this page until reload, so silence its caching
+    // before purging or an in-flight asset request recreates a cache.
+    if ('serviceWorker' in navigator) {
+      const ctrl = navigator.serviceWorker.controller;
+      const regs = await navigator.serviceWorker.getRegistrations();
+      if (ctrl) {
+        await new Promise(resolve => {
+          const done = () => {
+            navigator.serviceWorker.removeEventListener('message', onMsg);
+            resolve();
+          };
+          const onMsg = e => { if (e.data === 'CACHES_CLEARED') done(); };
+          navigator.serviceWorker.addEventListener('message', onMsg);
+          ctrl.postMessage('CLEAR_CACHES');
+          setTimeout(done, 1500);
+        });
+      }
+      await Promise.all(regs.map(r => r.unregister()));
+    }
+    if ('caches' in window) {
+      const names = await caches.keys();
+      await Promise.all(names.map(n => caches.delete(n)));
+    }
+    showToast('Local cache cleared 🧹 Reload to re-enable offline caching');
+    await refreshCacheUsage();
+  } catch (e) {
+    showToast(e.message);
+  }
 }
 
 function updateAuthUI() {
   const authEls = document.querySelectorAll('.auth-only');
   const guestBox = document.getElementById('guestBox');
   const userBox = document.getElementById('userBox');
-  const mobileBtn = document.getElementById('mobileAuthBtn');
   const adminBtn = document.getElementById('adminNavBtn');
+  const profileAvatar = document.getElementById('mobileProfileAvatar');
 
   if (currentUser) {
     authEls.forEach(el => el.classList.remove('hidden'));
@@ -120,9 +210,9 @@ function updateAuthUI() {
     document.getElementById('sideAvatar').src = currentUser.avatar_url;
     document.getElementById('sideDisplayName').textContent = currentUser.display_name;
     document.getElementById('sideAcct').textContent = `@${currentUser.acct}`;
-    if (mobileBtn) {
-      mobileBtn.textContent = `@${currentUser.username}`;
-      mobileBtn.onclick = () => openProfile(currentUser.username);
+    if (profileAvatar) {
+      profileAvatar.src = currentUser.avatar_url;
+      profileAvatar.alt = `@${currentUser.acct} menu`;
     }
     parseTwemoji(userBox);
     refreshNotificationsBadge();
@@ -131,9 +221,9 @@ function updateAuthUI() {
     if (adminBtn) adminBtn.classList.add('hidden');
     guestBox.classList.remove('hidden');
     userBox.classList.add('hidden');
-    if (mobileBtn) {
-      mobileBtn.textContent = 'Sign in';
-      mobileBtn.onclick = () => openAuthModal('login');
+    if (profileAvatar) {
+      profileAvatar.src = '/static/default-avatar.svg';
+      profileAvatar.alt = 'Menu';
     }
   }
 }
@@ -150,12 +240,28 @@ async function navTo(view) {
   const container = document.getElementById('mainContent');
   container.innerHTML = `<div class="text-center py-10 text-slate-400">Loading...</div>`;
 
+  const showFeedTabs = view === 'public' || view === 'home';
+  document.getElementById('feedTabs').classList.toggle('hidden', !showFeedTabs);
+
+  if (showFeedTabs) {
+    feedState = {
+      view,
+      category: '',
+      replies: view === 'public' ? storedReplyFilter() : 'include',
+      offset: 0,
+      loading: false,
+      done: false,
+    };
+    renderCategoryTabs();
+    renderReplyFilter();
+  }
+
   if (view === 'public') {
     titleEl.innerHTML = '<i class="fa-solid fa-earth-americas mr-2 text-brand-500"></i>Public Timeline';
-    await loadTimeline('/api/timelines/public');
+    await loadFeed(true);
   } else if (view === 'home') {
     titleEl.innerHTML = '<i class="fa-solid fa-house mr-2 text-brand-500"></i>Home Feed';
-    await loadTimeline('/api/timelines/home');
+    await loadFeed(true);
   } else if (view === 'notifications') {
     titleEl.innerHTML = '<i class="fa-solid fa-bell mr-2 text-brand-500"></i>Notifications';
     await loadNotifications();
@@ -170,6 +276,157 @@ async function navTo(view) {
     await loadAdminPanel();
   }
   parseTwemoji(document.getElementById('viewHeader'));
+}
+
+// --- Feed tabs, reply filter, infinite scroll ---
+const PAGE_SIZE = 20;
+
+function storedReplyFilter() {
+  return localStorage.getItem(REPLY_FILTER_KEY) === '1' ? 'exclude' : 'include';
+}
+
+function applyStoredReplyFilter() {
+  renderReplyFilter();
+}
+
+function renderCategoryTabs() {
+  const el = document.getElementById('categoryTabs');
+  if (!el) return;
+  const tabs = [{ key: '', label: 'All', icon: 'fa-layer-group' }].concat(
+    siteCategories.map(c => ({ key: c, label: c.charAt(0).toUpperCase() + c.slice(1), icon: categoryIcon(c) }))
+  );
+  el.innerHTML = tabs.map(t => `
+    <button onclick="setFeedCategory('${t.key}')" data-cat="${t.key}" class="cat-tab shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-1.5 ${feedState.category === t.key ? 'bg-brand-500 text-white border-brand-500' : 'border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900'}">
+      <i class="fa-solid ${t.icon}"></i>${escapeHtml(t.label)}
+    </button>`).join('');
+}
+
+function categoryIcon(c) {
+  return {
+    general: 'fa-comment', gaming: 'fa-gamepad', tech: 'fa-microchip', music: 'fa-music',
+    art: 'fa-palette', news: 'fa-newspaper', sports: 'fa-futbol', food: 'fa-utensils',
+    science: 'fa-flask', nsfw: 'fa-triangle-exclamation',
+  }[c] || 'fa-hashtag';
+}
+
+function renderReplyFilter() {
+  document.querySelectorAll('.reply-filter-btn').forEach(btn => {
+    const active = btn.dataset.replyFilter === feedState.replies;
+    btn.classList.toggle('bg-[#ffffff]', active);
+    btn.classList.toggle('dark:bg-neutral-800', active);
+    btn.classList.toggle('shadow-sm', active);
+    btn.classList.toggle('text-neutral-500', !active);
+  });
+  const hint = document.getElementById('feedHint');
+  if (hint) hint.textContent = feedState.replies === 'exclude' ? 'Replies hidden' : '';
+}
+
+function setFeedCategory(cat) {
+  if (feedState.category === cat) return;
+  feedState.category = cat;
+  renderCategoryTabs();
+  loadFeed(true);
+}
+
+function setReplyFilter(mode) {
+  feedState.replies = mode;
+  if (feedState.view === 'public') {
+    localStorage.setItem(REPLY_FILTER_KEY, mode === 'exclude' ? '1' : '0');
+  }
+  renderReplyFilter();
+  loadFeed(true);
+}
+
+function feedEndpoint() {
+  const base = feedState.view === 'home' ? '/api/timelines/home' : '/api/timelines/public';
+  const params = new URLSearchParams({
+    limit: String(PAGE_SIZE),
+    offset: String(feedState.offset),
+    replies: feedState.replies,
+  });
+  if (feedState.category) params.set('category', feedState.category);
+  return `${base}?${params.toString()}`;
+}
+
+async function loadFeed(reset = false) {
+  const container = document.getElementById('mainContent');
+  if (feedState.loading) return;
+  if (feedState.done && !reset) return;
+  feedState.loading = true;
+
+  if (reset) {
+    feedState.offset = 0;
+    feedState.done = false;
+    container.innerHTML = `<div class="text-center py-10 text-slate-400">Loading...</div>`;
+  }
+
+  const sentinel = document.getElementById('feedSentinel');
+  if (sentinel) sentinel.innerHTML = `<span class="text-xs text-slate-400">Loading more…</span>`;
+
+  try {
+    const posts = await apiFetch(feedEndpoint());
+    if (reset) container.innerHTML = '';
+    if (!posts.length) {
+      feedState.done = true;
+      if (reset) {
+        container.innerHTML = `
+          <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center text-slate-400">
+            <div class="text-3xl mb-2">🌱</div>
+            <p class="font-medium">No posts here yet. Be the first to say hello!</p>
+          </div>`;
+        parseTwemoji(container);
+      }
+    } else {
+      const html = posts.map(renderPostCard).join('');
+      if (reset) container.innerHTML = html;
+      else container.insertAdjacentHTML('beforeend', html);
+      feedState.offset += posts.length;
+      if (posts.length < PAGE_SIZE) feedState.done = true;
+      parseTwemoji(container);
+    }
+    renderFeedSentinel();
+  } catch (e) {
+    feedState.done = true;
+    if (reset) {
+      container.innerHTML = `<div class="p-6 text-center text-rose-500">${escapeHtml(e.message)}</div>`;
+    } else {
+      showToast(e.message);
+    }
+  } finally {
+    feedState.loading = false;
+  }
+}
+
+function renderFeedSentinel() {
+  const container = document.getElementById('mainContent');
+  if (!container) return;
+  let sentinel = document.getElementById('feedSentinel');
+  if (!sentinel) {
+    sentinel = document.createElement('div');
+    sentinel.id = 'feedSentinel';
+    sentinel.className = 'py-6 text-center text-xs text-slate-400';
+    container.appendChild(sentinel);
+  }
+  sentinel.textContent = feedState.done ? 'You are all caught up 🌿' : '';
+}
+
+function initInfiniteScroll() {
+  if (!('IntersectionObserver' in window)) return;
+  const container = document.getElementById('mainContent');
+  const observer = new IntersectionObserver(entries => {
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) return;
+      if (!['public', 'home'].includes(currentView)) return;
+      if (feedState.loading || feedState.done) return;
+      loadFeed(false);
+    });
+  }, { rootMargin: '400px 0px' });
+  // Observe the main column so appended posts keep triggering pagination.
+  const anchor = document.createElement('div');
+  anchor.id = 'scrollAnchor';
+  anchor.className = 'h-px w-full';
+  container.after(anchor);
+  observer.observe(anchor);
 }
 
 async function refreshCurrentView() {
@@ -207,27 +464,37 @@ function renderPostCard(p) {
   const cwHtml = p.content_warning
     ? `<div class="mb-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs font-medium">⚠️ CW: ${escapeHtml(p.content_warning)}</div>`
     : '';
+  const catHtml = p.category && p.category !== 'general'
+    ? `<button onclick="setFeedCategory('${escapeHtml(p.category)}')" class="mt-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-500 text-[10px] font-semibold uppercase tracking-wide hover:bg-brand-500/20 transition"><i class="fa-solid ${categoryIcon(p.category)}"></i>${escapeHtml(p.category)}</button>`
+    : '';
+  const replyHint = p.in_reply_to_id
+    ? `<span class="text-[10px] text-neutral-400"><i class="fa-solid fa-reply mr-1"></i>reply</span>`
+    : '';
   const mediaHtml = p.media && p.media.length
     ? `<div class="mt-3 grid ${p.media.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} gap-2">
-        ${p.media.map(m => `<img src="${escapeHtml(m.url)}" alt="${escapeHtml(m.alt_text)}" class="rounded-xl max-h-80 w-full object-cover border border-slate-200 dark:border-slate-800" loading="lazy" />`).join('')}
+        ${p.media.map(m => m.media_type === 'video'
+          ? `<video src="${escapeHtml(m.url)}" controls preload="metadata" class="rounded-xl max-h-80 w-full border border-slate-200 dark:border-slate-800"></video>`
+          : `<img src="${escapeHtml(m.url)}" alt="${escapeHtml(m.alt_text)}" class="rounded-xl max-h-80 w-full object-cover border border-slate-200 dark:border-slate-800" loading="lazy" />`).join('')}
        </div>`
     : '';
 
   return `
     <article id="post-${p.id}" class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm fade-in">
       <div class="flex items-start gap-3">
-        <img src="${escapeHtml(p.author.avatar_url)}" onclick="openProfile('${escapeHtml(p.author.username)}')" class="w-11 h-11 rounded-full object-cover cursor-pointer border border-neutral-200 dark:border-neutral-800" alt="avatar" />
+        <img src="${escapeHtml(p.author.avatar_url)}" onclick="openProfile('${escapeHtml(p.author.username)}')" class="w-11 h-11 rounded-full object-cover cursor-pointer border border-neutral-200 dark:border-neutral-800" alt="avatar" loading="lazy" />
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0 cursor-pointer" onclick="openProfile('${escapeHtml(p.author.username)}')">
               <span class="font-bold text-sm truncate hover:underline">${escapeHtml(p.author.display_name)}</span>
               <span class="text-xs text-neutral-500 truncate">@${escapeHtml(p.author.acct)}</span>
+              ${replyHint}
             </div>
             <span class="text-xs text-neutral-400 shrink-0">${timeAgo(p.created_at)}</span>
           </div>
 
           ${cwHtml}
           <div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(p.content)}</div>
+          ${catHtml}
           ${mediaHtml}
 
           <div class="mt-3 pt-2 flex items-center justify-between text-neutral-500 text-xs">
@@ -241,7 +508,7 @@ function renderPostCard(p) {
               <button onclick="toggleLike(${p.id})" id="like-btn-${p.id}" class="flex items-center gap-1.5 hover:text-rose-500 transition ${p.liked ? 'text-rose-500 font-bold' : ''}" title="Like">
                 <i class="${p.liked ? 'fa-solid' : 'fa-regular'} fa-heart"></i><span id="like-cnt-${p.id}">${p.likes_count}</span>
               </button>
-              <button onclick="sharePost(${p.id})" class="flex items-center gap-1.5 hover:text-brand-500 transition" title="Share">
+              <button onclick="openShareModal(${p.id})" class="flex items-center gap-1.5 hover:text-brand-500 transition" title="Share">
                 <i class="fa-solid fa-share-nodes"></i>
               </button>
               <button onclick="openThread(${p.id})" class="hover:text-brand-500 transition">Thread</button>
@@ -262,6 +529,7 @@ async function submitPost() {
   const content = input.value.trim();
   const cw = document.getElementById('cwInput').value.trim();
   const visibility = document.getElementById('postVisibility').value;
+  const category = document.getElementById('postCategory')?.value || 'general';
   if (!content && !uploadedMedia.length) return showToast('Write something first!');
 
   try {
@@ -271,6 +539,7 @@ async function submitPost() {
         content,
         content_warning: cw,
         visibility,
+        category,
         in_reply_to_id: replyToPostId,
         media_ids: uploadedMedia.map(m => m.id),
       }),
@@ -460,12 +729,57 @@ async function openProfile(username) {
       </div>`;
     html += data.posts.length
       ? data.posts.map(renderPostCard).join('')
-      : `<div class="text-center py-8 text-neutral-400 text-sm">No posts yet.</div>`;
+      : '';
+    if (u.is_remote) {
+      const remote = data.remote_posts || [];
+      html += `<div class="flex items-center justify-between px-1 pt-1">
+          <span class="text-xs text-neutral-500"><i class="fa-solid fa-earth-americas mr-1"></i>Latest from ${escapeHtml(u.domain)}</span>
+          <a href="${escapeHtml(u.ap_id || '#')}" target="_blank" rel="noopener" class="text-xs text-brand-500 hover:underline">Open original</a>
+        </div>`;
+      html += remote.length
+        ? remote.map(r => renderRemotePost(r, u)).join('')
+        : `<div class="text-center py-8 text-neutral-400 text-sm">No public posts available from this server.</div>`;
+    } else if (!data.posts.length) {
+      html += `<div class="text-center py-8 text-neutral-400 text-sm">No posts yet.</div>`;
+    }
     container.innerHTML = html;
     parseTwemoji(container);
   } catch (e) {
     showToast(e.message);
   }
+}
+
+function renderRemotePost(r, u) {
+  return `
+    <article class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm fade-in">
+      <div class="flex items-start gap-3">
+        <img src="${escapeHtml(u.avatar_url)}" class="w-11 h-11 rounded-full object-cover border border-neutral-200 dark:border-neutral-800" alt="avatar" loading="lazy" />
+        <div class="flex-1 min-w-0">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-bold text-sm truncate">${escapeHtml(u.display_name)}</span>
+              <span class="text-xs text-neutral-500 truncate">@${escapeHtml(u.acct)}</span>
+            </div>
+            <span class="text-xs text-neutral-400 shrink-0">${timeAgo(r.published)}</span>
+          </div>
+          ${r.content_warning ? `<div class="mb-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs font-medium">⚠️ CW: ${escapeHtml(r.content_warning)}</div>` : ''}
+          <div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(r.content)}</div>
+          <div class="mt-3 pt-2 flex items-center gap-3 text-xs text-neutral-500">
+            <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener" class="hover:text-brand-500"><i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>View on origin</a>
+            <button onclick="openShareModalRemote('${escapeHtml(r.url)}')" class="hover:text-brand-500"><i class="fa-solid fa-share-nodes mr-1"></i>Share</button>
+          </div>
+        </div>
+      </div>
+    </article>`;
+}
+
+function openShareModalRemote(url) {
+  shareTargetId = null;
+  document.getElementById('shareUrlInput').value = url;
+  const nativeBtn = document.getElementById('shareNativeBtn');
+  if (nativeBtn) nativeBtn.classList.toggle('hidden', !navigator.share);
+  document.getElementById('shareModal').classList.remove('hidden');
+  document.getElementById('shareModal').dataset.remoteUrl = url;
 }
 
 async function toggleFollow(username) {
@@ -482,29 +796,72 @@ async function toggleFollow(username) {
 async function loadExplore(query = '') {
   const container = document.getElementById('mainContent');
   try {
-    const users = await apiFetch(`/api/users?q=${encodeURIComponent(query)}`);
+    const data = await apiFetch(`/api/users/search?q=${encodeURIComponent(query)}&limit=10`);
+    const users = data.local || [];
+    const remote = data.remote || [];
+
     let html = `
-      <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 flex gap-2">
-        <input id="userSearchInput" type="text" value="${escapeHtml(query)}" placeholder="Search people by username or name..." class="flex-1 bg-transparent outline-none text-sm px-2" onkeydown="if(event.key==='Enter')loadExplore(this.value)" />
-        <button onclick="loadExplore(document.getElementById('userSearchInput').value)" class="px-4 py-1.5 rounded-xl bg-brand-500 text-white text-xs font-semibold">Search</button>
-      </div>`;
-    if (!users.length) {
-      html += `<div class="text-center py-8 text-slate-400 text-sm">No users found.</div>`;
-    } else {
-      html += users.map(u => `
-        <div onclick="openProfile('${escapeHtml(u.username)}')" class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3 cursor-pointer hover:border-brand-500 transition">
-          <img src="${escapeHtml(u.avatar_url)}" class="w-11 h-11 rounded-full object-cover" />
-          <div class="min-w-0 flex-1">
-            <div class="font-bold text-sm truncate">${escapeHtml(u.display_name)}</div>
-            <div class="text-xs text-slate-500 truncate">@${escapeHtml(u.acct)}</div>
-            ${u.bio ? `<div class="text-xs text-slate-400 truncate mt-0.5">${escapeHtml(u.bio)}</div>` : ''}
-          </div>
-          <span class="text-xs text-brand-500 font-semibold">View →</span>
+      <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+        <div class="flex gap-2">
+          <input id="userSearchInput" type="text" value="${escapeHtml(query)}" placeholder="Search name, or paste user@server.tld…" class="flex-1 bg-transparent outline-none text-sm px-2" onkeydown="if(event.key==='Enter')loadExplore(this.value)" />
+          <button onclick="loadExplore(document.getElementById('userSearchInput').value)" class="px-4 py-1.5 rounded-xl bg-brand-500 text-white text-xs font-semibold">Search</button>
         </div>
-      `).join('');
+        <p class="text-[11px] text-slate-400 px-2">Paste a full <span class="font-mono">user@server</span> handle to pull anyone in from the Fediverse.</p>
+      </div>`;
+
+    if (!users.length && !remote.length) {
+      html += `<div class="text-center py-8 text-slate-400 text-sm">No users found.</div>`;
     }
+
+    if (users.length) {
+      html += `<div class="px-1 pt-2 text-xs font-semibold text-slate-500">On this server</div>`;
+      html += users.map(u => userCardHtml(u)).join('');
+    }
+
+    if (remote.length) {
+      html += `<div class="px-1 pt-2 text-xs font-semibold text-slate-500">Across the Fediverse</div>`;
+      html += remote.map(r => `
+        <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3">
+          <img src="${escapeHtml(r.avatar_url || '/static/default-avatar.svg')}" class="w-11 h-11 rounded-full object-cover" loading="lazy" />
+          <div class="min-w-0 flex-1">
+            <div class="font-bold text-sm truncate">${escapeHtml(r.display_name)}</div>
+            <div class="text-xs text-slate-500 truncate">@${escapeHtml(r.acct)}</div>
+            ${r.bio ? `<div class="text-xs text-slate-400 truncate mt-0.5">${escapeHtml(r.bio)}</div>` : ''}
+          </div>
+          <button onclick="importRemote('${escapeHtml(r.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 text-white font-semibold shrink-0">Add</button>
+        </div>`).join('');
+    }
+
+    if (data.domains && !data.domains.length && query && !query.includes('@')) {
+      html += `<p class="text-[11px] text-slate-400 px-1">Tip: add servers to <span class="font-mono">FEDERATION_SEARCH_DOMAINS</span> to search keywords across the Fediverse.</p>`;
+    }
+
     container.innerHTML = html;
     parseTwemoji(container);
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+function userCardHtml(u) {
+  return `
+    <div onclick="openProfile('${escapeHtml(u.username)}')" class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3 cursor-pointer hover:border-brand-500 transition">
+      <img src="${escapeHtml(u.avatar_url)}" class="w-11 h-11 rounded-full object-cover" loading="lazy" />
+      <div class="min-w-0 flex-1">
+        <div class="font-bold text-sm truncate">${escapeHtml(u.display_name)}</div>
+        <div class="text-xs text-slate-500 truncate">@${escapeHtml(u.acct)}${u.is_remote ? ' <span class="text-[10px] px-1 rounded bg-brand-500/15 text-brand-500">remote</span>' : ''}</div>
+        ${u.bio ? `<div class="text-xs text-slate-400 truncate mt-0.5">${escapeHtml(u.bio)}</div>` : ''}
+      </div>
+      <span class="text-xs text-brand-500 font-semibold">View →</span>
+    </div>`;
+}
+
+async function importRemote(acct) {
+  showToast('Adding @' + acct + '…');
+  try {
+    const user = await apiFetch(`/api/users/resolve?handle=${encodeURIComponent(acct)}`);
+    showToast('Added @' + acct);
+    await openProfile(user.username);
   } catch (e) {
     showToast(e.message);
   }
@@ -670,19 +1027,213 @@ async function uploadProfileImage(input, kind) {
   input.value = '';
 }
 
-async function sharePost(postId) {
-  const url = `${window.location.origin}/posts/${postId}`;
-  if (navigator.share) {
-    try {
-      await navigator.share({ title: 'Fediverse Post', url });
-      return;
-    } catch {}
-  }
+// --- Share ---
+function postUrl(postId) {
+  const modal = document.getElementById('shareModal');
+  if (!postId && modal?.dataset.remoteUrl) return modal.dataset.remoteUrl;
+  return `${window.location.origin}/posts/${postId}`;
+}
+
+function openShareModal(postId) {
+  shareTargetId = postId;
+  const modal = document.getElementById('shareModal');
+  delete modal.dataset.remoteUrl;
+  const url = postUrl(postId);
+  document.getElementById('shareUrlInput').value = url;
+  const nativeBtn = document.getElementById('shareNativeBtn');
+  if (nativeBtn) nativeBtn.classList.toggle('hidden', !navigator.share);
+  modal.classList.remove('hidden');
+  parseTwemoji(modal);
+}
+
+function closeShareModal() {
+  const modal = document.getElementById('shareModal');
+  modal.classList.add('hidden');
+  delete modal.dataset.remoteUrl;
+  shareTargetId = null;
+}
+
+async function copyText(text) {
   try {
-    await navigator.clipboard.writeText(url);
-    showToast('Post link copied to clipboard 🔗');
+    await navigator.clipboard.writeText(text);
+    return true;
   } catch {
-    showToast(url);
+    const input = document.getElementById('shareUrlInput');
+    input.value = text;
+    input.select();
+    return false;
+  }
+}
+
+async function shareCopyLink() {
+  const url = postUrl(shareTargetId);
+  const ok = await copyText(url);
+  showToast(ok ? 'Link copied 🔗' : url);
+}
+
+async function shareNative() {
+  try {
+    await navigator.share({ title: 'Fediverse Post', url: postUrl(shareTargetId) });
+    closeShareModal();
+  } catch {}
+}
+
+function shareMastodon() {
+  const url = postUrl(shareTargetId);
+  window.open(`https://share.joinmastodon.org/?text=${encodeURIComponent(url)}`, '_blank', 'noopener');
+}
+
+async function shareBoost() {
+  const id = shareTargetId;
+  closeShareModal();
+  if (id) await toggleBoost(id);
+  else showToast('Remote posts can be boosted from their origin server');
+}
+
+async function sharePost(postId) {
+  openShareModal(postId);
+}
+
+// --- Settings ---
+function openSettings() {
+  if (!currentUser) return openAuthModal('login');
+  const modal = document.getElementById('settingsModal');
+  modal.classList.remove('hidden');
+  document.getElementById('settingsHandle').textContent = `@${currentUser.acct}`;
+  document.getElementById('settingsCurrentPassword').value = '';
+  document.getElementById('settingsNewPassword').value = '';
+  document.getElementById('settingsConfirmPassword').value = '';
+  document.getElementById('settingsDeletePassword').value = '';
+  document.getElementById('settingsThemeLabel').textContent =
+    document.documentElement.classList.contains('dark') ? 'Dark' : 'Light';
+  const adminTab = document.getElementById('settingsAdminTabBtn');
+  if (adminTab) adminTab.classList.toggle('hidden', !currentUser.is_admin);
+  settingsTab('account');
+  refreshCacheUsage();
+  if (currentUser.is_admin) loadAppearanceInputs();
+  parseTwemoji(modal);
+}
+
+function closeSettings() {
+  document.getElementById('settingsModal').classList.add('hidden');
+}
+
+function settingsTab(tab) {
+  ['account', 'appearance', 'federation', 'data', 'admin'].forEach(name => {
+    const section = document.getElementById(`settings${name.charAt(0).toUpperCase()}${name.slice(1)}`);
+    if (section) section.classList.toggle('hidden', name !== tab);
+  });
+  document.querySelectorAll('.settings-tab').forEach(btn => {
+    const active = btn.dataset.settingsTab === tab;
+    btn.classList.toggle('bg-[#ffffff]', active);
+    btn.classList.toggle('dark:bg-neutral-800', active);
+    btn.classList.toggle('shadow-sm', active);
+    btn.classList.toggle('text-neutral-500', !active);
+  });
+  if (tab === 'data') refreshCacheUsage();
+}
+
+async function submitPasswordChange(e) {
+  e.preventDefault();
+  const current = document.getElementById('settingsCurrentPassword').value;
+  const next = document.getElementById('settingsNewPassword').value;
+  const confirm = document.getElementById('settingsConfirmPassword').value;
+  if (next !== confirm) return showToast('New passwords do not match');
+  try {
+    const res = await apiFetch('/api/auth/me/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: current, new_password: next }),
+    });
+    showToast(res.message || 'Password updated');
+    document.getElementById('settingsCurrentPassword').value = '';
+    document.getElementById('settingsNewPassword').value = '';
+    document.getElementById('settingsConfirmPassword').value = '';
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function resolveFediHandle() {
+  const input = document.getElementById('settingsFediHandle');
+  const handle = input.value.trim();
+  if (!handle) return showToast('Enter user@server.tld');
+  showToast('Looking up…');
+  try {
+    const user = await apiFetch(`/api/users/resolve?handle=${encodeURIComponent(handle)}`);
+    closeSettings();
+    await openProfile(user.username);
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+async function exportMyData() {
+  try {
+    const data = await apiFetch('/api/auth/me/export', { method: 'POST' });
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pyfediverse-${data.account.username}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Export downloaded 📦');
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+async function deleteMyAccount() {
+  const password = document.getElementById('settingsDeletePassword').value;
+  if (!password) return showToast('Enter your password to confirm');
+  if (!confirm('Delete your account and all posts? This cannot be undone.')) return;
+  try {
+    await apiFetch('/api/auth/me', { method: 'DELETE', body: JSON.stringify({ password }) });
+    closeSettings();
+    logout();
+    showToast('Account deleted');
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+// --- Admin colour customiser ---
+async function loadAppearanceInputs() {
+  try {
+    const a = await apiFetch('/api/appearance');
+    document.getElementById('colorBrand500').value = a.brand_500;
+    document.getElementById('colorBrand600').value = a.brand_600;
+    document.getElementById('colorBrand700').value = a.brand_700;
+    document.getElementById('colorBgLight').value = a.bg_light;
+    document.getElementById('colorBgDark').value = a.bg_dark;
+  } catch {}
+}
+
+async function saveAppearance() {
+  const payload = {
+    brand_500: document.getElementById('colorBrand500').value,
+    brand_600: document.getElementById('colorBrand600').value,
+    brand_700: document.getElementById('colorBrand700').value,
+    bg_light: document.getElementById('colorBgLight').value,
+    bg_dark: document.getElementById('colorBgDark').value,
+  };
+  try {
+    const a = await apiFetch('/api/admin/appearance', { method: 'PUT', body: JSON.stringify(payload) });
+    applyAppearance(a);
+    showToast('Site colours saved 🎨');
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+async function resetAppearance() {
+  try {
+    const a = await apiFetch('/api/admin/appearance', { method: 'DELETE' });
+    applyAppearance(a);
+    await loadAppearanceInputs();
+    showToast('Colours reset');
+  } catch (e) {
+    showToast(e.message);
   }
 }
 

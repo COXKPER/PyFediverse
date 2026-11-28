@@ -116,14 +116,16 @@ def run_tests():
 
     # 11. fedicontrol.py CLI verification (create admin, defederate, list)
     py = ".venv/bin/python"
-    subprocess.run([py, "fedicontrol.py", "create-user", "cli_admin", "admin@example.com", "adminpass123", "--admin"], check=True)
+    # Unique name keeps the suite re-runnable against an existing database.
+    cli_admin = f"cli_admin_{int(time.time())}"
+    subprocess.run([py, "fedicontrol.py", "create-user", cli_admin, f"{cli_admin}@example.com", "adminpass123", "--admin"], check=True)
     subprocess.run([py, "fedicontrol.py", "defederate", "spam.example", "--reason", "Spam instance"], check=True)
     out = subprocess.check_output([py, "fedicontrol.py", "list-defederated"], text=True)
     assert "spam.example" in out
 
     # 12. Admin Panel API verification via cli_admin
     with TestClient(app) as client:
-        r = client.post("/api/auth/login", json={"username": "cli_admin", "password": "adminpass123"})
+        r = client.post("/api/auth/login", json={"username": cli_admin, "password": "adminpass123"})
         assert r.status_code == 200 and r.json()["user"]["is_admin"] is True
         admin_hdrs = {"Authorization": f"Bearer {r.json()['token']}"}
 

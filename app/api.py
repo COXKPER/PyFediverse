@@ -1,4 +1,5 @@
 """REST API routes for authentication, posts, timelines, users, follows, media, and notifications."""
+import datetime
 import os
 import re
 import uuid
@@ -7,7 +8,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -15,10 +16,55 @@ from app.activitypub import generate_rsa_keypair
 from app.auth import create_token, get_current_user, get_optional_user, hash_password, verify_password
 from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION, UPLOAD_DIR
 from app.database import get_db
+from app.federation import (
+    FederationError,
+    fetch_remote_outbox,
+    looks_remote,
+    resolve_remote_user,
+    search_remote,
+    split_acct,
+)
 from app.lua_algo import DEFAULT_LUA_TEMPLATE, rank_posts_with_lua, validate_lua_algorithm
-from app.models import Algorithm, BlockedDomain, Boost, Follow, Like, Media, Notification, Post, Report, User
+from app.models import Algorithm, BlockedDomain, Boost, Follow, Like, Media, Notification, Post, Report, Setting, User
 
 router = APIRouter(prefix="/api", tags=["api"])
+
+CATEGORIES = ["general", "gaming", "tech", "music", "art", "news", "sports", "food", "science", "nsfw"]
+DEFAULT_APPEARANCE = {
+    "brand_500": "#6366f1",
+    "brand_600": "#4f46e5",
+    "brand_700": "#4338ca",
+    "bg_light": "#ffffff",
+    "bg_dark": "#000000",
+}
+
+
+async def _get_setting(db: AsyncSession, key: str, default: str = "") -> str:
+    row = (await db.execute(select(Setting).where(Setting.key == key))).scalar_one_or_none()
+    return row.value if row else default
+
+
+async def _set_setting(db: AsyncSession, key: str, value: str) -> None:
+    row = (await db.execute(select(Setting).where(Setting.key == key))).scalar_one_or_none()
+    if row:
+        row.value = value
+    else:
+        db.add(Setting(key=key, value=value))
+
+
+async def get_appearance(db: AsyncSession) -> dict:
+    import json
+
+    raw = await _get_setting(db, "appearance", "")
+    appearance = dict(DEFAULT_APPEARANCE)
+    if raw:
+        try:
+            stored = json.loads(raw)
+            if isinstance(stored, dict):
+                appearance.update({k: v for k, v in stored.items() if k in DEFAULT_APPEARANCE})
+        except ValueError:
+            pass
+    return appearance
 
 
 # --- Schemas ---
@@ -40,11 +86,26 @@ class ProfileUpdateReq(BaseModel):
     avatar_url: Optional[str] = None
     header_url: Optional[str] = None
 
+class PasswordChangeReq(BaseModel):
+    current_password: str
+    new_password: str
+
+class AccountDeleteReq(BaseModel):
+    password: str
+
+class AppearanceReq(BaseModel):
+    brand_500: str = "#6366f1"
+    brand_600: str = "#4f46e5"
+    brand_700: str = "#4338ca"
+    bg_light: str = "#ffffff"
+    bg_dark: str = "#000000"
+
 
 class PostCreateReq(BaseModel):
     content: str
     content_warning: str = ""
     visibility: str = "public"
+    category: str = "general"
     in_reply_to_id: Optional[int] = None
     media_ids: list[int] = []
 
@@ -86,7 +147,7 @@ def serialize_user(u: User, follower_count: int = 0, following_count: int = 0, i
     return {
         "id": u.id,
         "username": u.username,
-        "acct": f"{u.username}@{DOMAIN}",
+        "acct": u.username if u.is_remote else f"{u.username}@{DOMAIN}",
         "display_name": u.display_name or u.username,
         "bio": u.bio or "",
         "avatar_url": proxy_img_url(u.avatar_url) if u.avatar_url else "/static/default-avatar.svg",
@@ -97,6 +158,8 @@ def serialize_user(u: User, follower_count: int = 0, following_count: int = 0, i
         "is_following": is_following,
         "is_admin": bool(u.is_admin),
         "is_banned": bool(u.is_banned),
+        "is_remote": bool(u.is_remote),
+        "domain": u.remote_domain or DOMAIN,
     }
 
 
@@ -126,6 +189,7 @@ async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -
         "content": p.content,
         "content_warning": p.content_warning or "",
         "visibility": p.visibility,
+        "category": p.category or "general",
         "in_reply_to_id": p.in_reply_to_id,
         "created_at": p.created_at.isoformat() if p.created_at else "",
         "author": {
@@ -159,6 +223,8 @@ async def instance_info(db: AsyncSession = Depends(get_db)):
         "domain": DOMAIN,
         "users_count": users,
         "posts_count": posts,
+        "appearance": await get_appearance(db),
+        "categories": CATEGORIES,
     }
 
 
@@ -274,6 +340,95 @@ async def upload_banner(
     return serialize_user(current_user)
 
 
+@router.post("/auth/me/password")
+async def change_password(
+    req: PasswordChangeReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if current_user.is_remote or not current_user.password_hash:
+        raise HTTPException(400, "Remote accounts cannot change a password here")
+    if not verify_password(req.current_password, current_user.password_hash):
+        raise HTTPException(400, "Current password is incorrect")
+    new_password = req.new_password.strip()
+    if len(new_password) < 6:
+        raise HTTPException(400, "New password must be at least 6 characters")
+    if new_password == req.current_password:
+        raise HTTPException(400, "New password must be different from the current one")
+    current_user.password_hash = hash_password(new_password)
+    await db.commit()
+    return {"ok": True, "message": "Password updated"}
+
+
+@router.post("/auth/me/export")
+async def export_account(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    posts = (
+        await db.execute(select(Post).where(Post.author_id == current_user.id).order_by(desc(Post.created_at)))
+    ).scalars().all()
+    following = (
+        await db.execute(select(Follow).where(Follow.follower_id == current_user.id))
+    ).scalars().all()
+    target_ids = [f.following_id for f in following]
+    following_users = []
+    if target_ids:
+        following_users = (
+            await db.execute(select(User).where(User.id.in_(target_ids)))
+        ).scalars().all()
+    return {
+        "exported_at": datetime.datetime.utcnow().isoformat(),
+        "account": {
+            "username": current_user.username,
+            "acct": current_user.username if current_user.is_remote else f"{current_user.username}@{DOMAIN}",
+            "display_name": current_user.display_name,
+            "bio": current_user.bio,
+            "avatar_url": current_user.avatar_url,
+            "header_url": current_user.header_url,
+            "created_at": current_user.created_at.isoformat() if current_user.created_at else "",
+        },
+        "posts": [
+            {
+                "id": p.id,
+                "content": p.content,
+                "content_warning": p.content_warning,
+                "visibility": p.visibility,
+                "created_at": p.created_at.isoformat() if p.created_at else "",
+            }
+            for p in posts
+        ],
+        "following": [serialize_user(u) for u in following_users],
+    }
+
+
+@router.delete("/auth/me")
+async def delete_account(
+    req: AccountDeleteReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if current_user.is_admin:
+        raise HTTPException(400, "Demote this admin account before deleting it")
+    if current_user.password_hash and not verify_password(req.password, current_user.password_hash):
+        raise HTTPException(400, "Password is incorrect")
+
+    # Clear dependent rows first so foreign keys stay consistent on every backend.
+    await db.execute(delete(Like).where(Like.user_id == current_user.id))
+    await db.execute(delete(Boost).where(Boost.user_id == current_user.id))
+    await db.execute(
+        delete(Follow).where(or_(Follow.follower_id == current_user.id, Follow.following_id == current_user.id))
+    )
+    await db.execute(
+        delete(Notification).where(
+            or_(Notification.user_id == current_user.id, Notification.from_user_id == current_user.id)
+        )
+    )
+    await db.execute(delete(Report).where(Report.reporter_id == current_user.id))
+    await db.execute(delete(Algorithm).where(Algorithm.author_id == current_user.id))
+    await db.execute(delete(Post).where(Post.author_id == current_user.id))
+    await db.delete(current_user)
+    await db.commit()
+    return {"ok": True, "message": "Account deleted"}
+
+
 # --- Media Upload ---
 @router.post("/media/upload")
 async def upload_media(
@@ -308,18 +463,25 @@ async def upload_media(
 async def public_timeline(
     limit: int = 30,
     offset: int = 0,
+    category: str = "",
+    replies: str = "exclude",
     current_user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
+    stmt = (
+        select(Post)
+        .options(selectinload(Post.author))
+        .where(Post.visibility == "public")
+        .order_by(desc(Post.created_at))
+    )
+    if category and category in CATEGORIES:
+        stmt = stmt.where(Post.category == category)
+    if replies == "exclude":
+        stmt = stmt.where(Post.in_reply_to_id.is_(None))
+    elif replies == "only":
+        stmt = stmt.where(Post.in_reply_to_id.is_not(None))
     posts = (
-        await db.execute(
-            select(Post)
-            .options(selectinload(Post.author))
-            .where(Post.visibility == "public")
-            .order_by(desc(Post.created_at))
-            .offset(offset)
-            .limit(min(limit, 50))
-        )
+        await db.execute(stmt.offset(offset).limit(min(limit, 50)))
     ).scalars().all()
     return [await serialize_post(p, current_user, db) for p in posts]
 
@@ -328,6 +490,8 @@ async def public_timeline(
 async def home_timeline(
     limit: int = 30,
     offset: int = 0,
+    category: str = "",
+    replies: str = "include",
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -335,15 +499,20 @@ async def home_timeline(
         await db.execute(select(Follow.following_id).where(Follow.follower_id == current_user.id))
     ).scalars().all()
     ids = list(set(following_ids) | {current_user.id})
+    stmt = (
+        select(Post)
+        .options(selectinload(Post.author))
+        .where(Post.author_id.in_(ids))
+        .order_by(desc(Post.created_at))
+    )
+    if category and category in CATEGORIES:
+        stmt = stmt.where(Post.category == category)
+    if replies == "exclude":
+        stmt = stmt.where(Post.in_reply_to_id.is_(None))
+    elif replies == "only":
+        stmt = stmt.where(Post.in_reply_to_id.is_not(None))
     posts = (
-        await db.execute(
-            select(Post)
-            .options(selectinload(Post.author))
-            .where(Post.author_id.in_(ids))
-            .order_by(desc(Post.created_at))
-            .offset(offset)
-            .limit(min(limit, 50))
-        )
+        await db.execute(stmt.offset(offset).limit(min(limit, 50)))
     ).scalars().all()
     return [await serialize_post(p, current_user, db) for p in posts]
 
@@ -365,6 +534,7 @@ async def create_post(
         content=content,
         content_warning=req.content_warning.strip()[:256],
         visibility=req.visibility if req.visibility in {"public", "unlisted", "followers", "direct"} else "public",
+        category=req.category if req.category in CATEGORIES else "general",
         in_reply_to_id=req.in_reply_to_id,
     )
     db.add(post)
@@ -480,13 +650,87 @@ async def toggle_boost(
 
 # --- Users & Follows ---
 @router.get("/users")
-async def search_users(q: str = "", db: AsyncSession = Depends(get_db)):
-    stmt = select(User).order_by(desc(User.created_at)).limit(20)
-    if q.strip():
-        like_q = f"%{q.strip()}%"
-        stmt = select(User).where(or_(User.username.ilike(like_q), User.display_name.ilike(like_q))).limit(20)
-    users = (await db.execute(stmt)).scalars().all()
+async def search_users(
+    q: str = "",
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    query = q.strip()
+    if not query:
+        users = (
+            await db.execute(
+                select(User).where(User.is_remote.is_(False)).order_by(desc(User.created_at)).limit(20)
+            )
+        ).scalars().all()
+        return [serialize_user(u) for u in users]
+
+    if looks_remote(query):
+        # Full handle or actor URL: resolve over the network and cache the actor.
+        try:
+            remote = await resolve_remote_user(db, query, signer=current_user)
+        except FederationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return [serialize_user(remote)]
+
+    like_q = f"%{query}%"
+    users = (
+        await db.execute(
+            select(User)
+            .where(or_(User.username.ilike(like_q), User.display_name.ilike(like_q)))
+            .order_by(User.is_remote, desc(User.created_at))
+            .limit(20)
+        )
+    ).scalars().all()
     return [serialize_user(u) for u in users]
+
+
+@router.get("/users/search")
+async def search_users_across_servers(q: str = "", limit: int = 10, db: AsyncSession = Depends(get_db)):
+    """Search local accounts plus remote directories for a keyword."""
+    query = q.strip()
+    if not query:
+        return {"local": [], "remote": [], "domains": []}
+
+    like_q = f"%{query}%"
+    local = (
+        await db.execute(
+            select(User)
+            .where(or_(User.username.ilike(like_q), User.display_name.ilike(like_q)))
+            .order_by(User.is_remote, desc(User.created_at))
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    remote = []
+    if not looks_remote(query):
+        try:
+            remote = await search_remote(query, limit=limit)
+        except Exception:
+            remote = []
+
+    from app.federation import directory_domains
+
+    return {
+        "local": [serialize_user(u) for u in local],
+        "remote": remote,
+        "domains": directory_domains(),
+    }
+
+
+@router.get("/users/resolve")
+async def resolve_user(
+    handle: str,
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Turn user@server.tld into a cached local profile row."""
+    if not looks_remote(handle):
+        raise HTTPException(400, "Use the form user@server.tld for remote accounts")
+    try:
+        remote = await resolve_remote_user(db, handle, signer=current_user)
+    except FederationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return serialize_user(remote)
 
 
 @router.get("/users/{username}")
@@ -505,6 +749,16 @@ async def get_user_profile(
         is_following = (
             await db.execute(select(Follow).where(Follow.follower_id == current_user.id, Follow.following_id == user.id))
         ).scalar_one_or_none() is not None
+
+    if user.is_remote:
+        # Remote accounts have no local posts; show their outbox live instead.
+        remote_posts = await fetch_remote_outbox(user.outbox_url, signer=current_user)
+        return {
+            "user": serialize_user(user, fc, fgc, is_following),
+            "posts": [],
+            "remote_posts": remote_posts,
+        }
+
     posts = (
         await db.execute(
             select(Post).options(selectinload(Post.author)).where(Post.author_id == user.id).order_by(desc(Post.created_at)).limit(30)
@@ -537,6 +791,17 @@ async def toggle_follow(
         db.add(Follow(follower_id=current_user.id, following_id=target.id, accepted=True))
         following = True
         db.add(Notification(user_id=target.id, type="follow", from_user_id=current_user.id))
+        if target.is_remote and target.inbox_url:
+            from app.activitypub import deliver_activity
+
+            follow_act = {
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": f"{FEDIWEB}/users/{current_user.username}#follow-{uuid.uuid4().hex}",
+                "type": "Follow",
+                "actor": f"{FEDIWEB}/users/{current_user.username}",
+                "object": target.ap_id or target.username,
+            }
+            await deliver_activity(current_user, target.inbox_url, follow_act)
     await db.commit()
     fc = (await db.execute(select(func.count(Follow.id)).where(Follow.following_id == target.id))).scalar() or 0
     return {"following": following, "followers_count": fc}
@@ -770,6 +1035,42 @@ async def algorithm_timeline(
 def _require_admin(user: User):
     if not user.is_admin:
         raise HTTPException(403, "Admin privileges required")
+
+
+@router.get("/appearance")
+async def read_appearance(db: AsyncSession = Depends(get_db)):
+    return await get_appearance(db)
+
+
+@router.put("/admin/appearance")
+async def update_appearance(
+    req: AppearanceReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    import json
+    import re as _re
+
+    hex_re = _re.compile(r"^#[0-9a-fA-F]{6}$")
+    values = req.model_dump()
+    for key, value in values.items():
+        if not hex_re.match(value):
+            raise HTTPException(400, f"{key} must be a #rrggbb hex colour")
+    await _set_setting(db, "appearance", json.dumps(values))
+    await db.commit()
+    return await get_appearance(db)
+
+
+@router.delete("/admin/appearance")
+async def reset_appearance(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    await _set_setting(db, "appearance", "")
+    await db.commit()
+    return await get_appearance(db)
 
 
 @router.get("/admin/overview")
