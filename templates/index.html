@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ sitename }} — Fediverse</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" />
+  <script src="https://cdn.jsdelivr.net/npm/@twemoji/api@latest/dist/twemoji.min.js" crossorigin="anonymous"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: { 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca' }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    img.emoji {
+      height: 1.2em;
+      width: 1.2em;
+      margin: 0 .08em 0 .1em;
+      vertical-align: -0.2em;
+      display: inline-block;
+    }
+    .fade-in { animation: fadeIn 0.2s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  </style>
+</head>
+<body class="bg-[#ffffff] dark:bg-[#000000] text-neutral-900 dark:text-neutral-100 min-h-screen transition-colors">
+
+  <!-- Top Mobile Nav with Hamburger -->
+  <header class="lg:hidden sticky top-0 z-30 bg-[#ffffff]/90 dark:bg-[#000000]/90 backdrop-blur border-b border-neutral-200 dark:border-neutral-800 px-4 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <button onclick="toggleMobileMenu()" aria-label="Open menu" class="p-2 -ml-1 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-lg">
+        <i class="fa-solid fa-bars"></i>
+      </button>
+      <a href="/" onclick="navTo('public'); return false;" class="flex items-center gap-2 font-bold text-lg text-brand-500">
+        <i class="fa-solid fa-globe"></i>
+        <span>{{ sitename }}</span>
+      </a>
+    </div>
+    <div class="flex items-center gap-2">
+      <button onclick="toggleTheme()" class="p-2 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-900" title="Toggle theme">
+        <i class="fa-solid fa-circle-half-stroke"></i>
+      </button>
+      <button id="mobileAuthBtn" onclick="openAuthModal('login')" class="px-3 py-1.5 rounded-lg bg-brand-500 text-white text-sm font-medium">Sign in</button>
+    </div>
+  </header>
+
+  <!-- Mobile Drawer Backdrop -->
+  <div id="mobileDrawerBackdrop" onclick="toggleMobileMenu(false)" class="hidden fixed inset-0 z-40 bg-black/70 lg:hidden"></div>
+
+  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-4 grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+    <!-- Left Sidebar (also acts as mobile hamburger drawer) -->
+    <aside id="sidebarDrawer" class="hidden lg:block fixed lg:static inset-y-0 left-0 z-50 w-72 lg:w-auto lg:col-span-3 p-4 lg:p-0 bg-[#ffffff] dark:bg-[#000000] lg:bg-transparent overflow-y-auto">
+      <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm lg:sticky lg:top-4">
+        <div class="flex items-center justify-between mb-4">
+          <a href="/" onclick="navTo('public'); toggleMobileMenu(false); return false;" class="flex items-center gap-2.5 font-extrabold text-xl text-brand-500">
+            <i class="fa-solid fa-globe text-2xl"></i>
+            <span>{{ sitename }}</span>
+          </a>
+          <div class="flex items-center gap-1">
+            <button onclick="toggleTheme()" class="hidden lg:inline-flex p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-base" title="Toggle dark/light mode">
+              <i class="fa-solid fa-circle-half-stroke"></i>
+            </button>
+            <button onclick="toggleMobileMenu(false)" class="lg:hidden p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-base" aria-label="Close menu">
+              <i class="fa-solid fa-xmark"></i>
+            </button>
+          </div>
+        </div>
+
+        <nav class="space-y-1">
+          <button onclick="navTo('public'); toggleMobileMenu(false)" data-nav="public" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-solid fa-earth-americas w-5 text-center"></i> <span>Local &amp; Public</span>
+          </button>
+          <button onclick="navTo('home'); toggleMobileMenu(false)" data-nav="home" class="nav-btn auth-only hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-solid fa-house w-5 text-center"></i> <span>Home Feed</span>
+          </button>
+          <button onclick="navTo('notifications'); toggleMobileMenu(false)" data-nav="notifications" class="nav-btn auth-only hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <span class="flex items-center gap-3"><i class="fa-solid fa-bell w-5 text-center"></i> <span>Notifications</span></span>
+            <span id="notifBadge" class="hidden px-2 py-0.5 text-xs rounded-full bg-rose-500 text-white">0</span>
+          </button>
+          <button onclick="navTo('explore'); toggleMobileMenu(false)" data-nav="explore" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-solid fa-magnifying-glass w-5 text-center"></i> <span>Explore People</span>
+          </button>
+          <button onclick="navTo('algorithms'); toggleMobileMenu(false)" data-nav="algorithms" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-solid fa-code w-5 text-center"></i> <span>Algorithms</span>
+          </button>
+          <button onclick="openProfile(currentUser?.username); toggleMobileMenu(false)" class="nav-btn auth-only hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-solid fa-user w-5 text-center"></i> <span>My Profile</span>
+          </button>
+          <button id="adminNavBtn" onclick="navTo('admin'); toggleMobileMenu(false)" data-nav="admin" class="nav-btn hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium text-amber-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-solid fa-shield-halved w-5 text-center"></i> <span>Admin Panel</span>
+          </button>
+        </nav>
+
+        <!-- User Card / Auth CTA -->
+        <div id="sidebarAuth" class="mt-5 pt-4 border-t border-neutral-200 dark:border-neutral-800">
+          <div id="guestBox" class="space-y-2">
+            <p class="text-xs text-neutral-500 dark:text-neutral-400">Join {{ sitename }} to post, reply, boost &amp; federate!</p>
+            <button onclick="openAuthModal('login'); toggleMobileMenu(false)" class="w-full py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm transition">
+              <i class="fa-solid fa-right-to-bracket mr-1.5"></i>Sign In
+            </button>
+            <button onclick="openAuthModal('register'); toggleMobileMenu(false)" class="w-full py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 font-semibold text-sm transition">
+              <i class="fa-solid fa-user-plus mr-1.5"></i>Create Account
+            </button>
+          </div>
+          <div id="userBox" class="hidden space-y-3">
+            <div class="flex items-center gap-3">
+              <img id="sideAvatar" src="/static/default-avatar.svg" class="w-10 h-10 rounded-full object-cover border border-neutral-200 dark:border-neutral-800" alt="avatar" />
+              <div class="min-w-0 flex-1">
+                <div id="sideDisplayName" class="font-bold text-sm truncate"></div>
+                <div id="sideAcct" class="text-xs text-neutral-500 truncate"></div>
+              </div>
+            </div>
+            <div class="flex gap-2">
+              <button onclick="openEditProfile(); toggleMobileMenu(false)" class="flex-1 py-1.5 text-xs rounded-lg border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900">
+                <i class="fa-solid fa-pen-to-square mr-1"></i>Edit Profile
+              </button>
+              <button onclick="logout(); toggleMobileMenu(false)" class="px-3 py-1.5 text-xs rounded-lg text-rose-500 hover:bg-rose-500/10" title="Logout">
+                <i class="fa-solid fa-right-from-bracket"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <main class="lg:col-span-6 space-y-4">
+      <!-- Composer -->
+      <div id="composerCard" class="auth-only hidden bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm">
+        <div id="replyBanner" class="hidden mb-2 px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-500 text-xs flex items-center justify-between">
+          <span id="replyBannerText">Replying to post...</span>
+          <button onclick="clearReply()" class="font-bold hover:underline"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+
+        <input id="cwInput" type="text" placeholder="Content warning (optional)" class="hidden w-full mb-2 px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-sm border border-transparent focus:border-brand-500 outline-none" />
+
+        <textarea id="postContent" rows="3" placeholder="What's happening in the Fediverse? ✨" class="w-full bg-transparent resize-none outline-none text-base placeholder-neutral-400"></textarea>
+
+        <!-- Uploaded image previews -->
+        <div id="mediaPreview" class="flex flex-wrap gap-2 mt-2"></div>
+
+        <div class="mt-3 pt-3 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Attach image">
+              <i class="fa-regular fa-image"></i>
+              <input id="mediaFile" type="file" accept="image/*" class="hidden" onchange="handleMediaUpload(this)" />
+            </label>
+            <button type="button" onclick="toggleEmojiPicker()" class="p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Insert emoji">
+              <i class="fa-regular fa-face-smile"></i>
+            </button>
+            <button type="button" onclick="toggleCW()" class="px-2.5 py-1.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-neutral-500" title="Content Warning">
+              <i class="fa-solid fa-triangle-exclamation mr-1"></i>CW
+            </button>
+            <select id="postVisibility" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
+              <option value="public">Public</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="followers">Followers</option>
+            </select>
+          </div>
+          <div class="flex items-center gap-3">
+            <span id="charCount" class="text-xs text-neutral-400">0 / 5000</span>
+            <button onclick="submitPost()" class="px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm shadow-sm transition">
+              <i class="fa-solid fa-paper-plane mr-1.5"></i>Post
+            </button>
+          </div>
+        </div>
+
+        <!-- Quick Twemoji Picker -->
+        <div id="emojiPicker" class="hidden mt-3 p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 flex flex-wrap gap-1.5 text-xl">
+        </div>
+      </div>
+
+      <!-- View Header -->
+      <div id="viewHeader" class="flex items-center justify-between px-1">
+        <h1 id="viewTitle" class="text-lg font-bold"><i class="fa-solid fa-earth-americas mr-2 text-brand-500"></i>Public Timeline</h1>
+        <button onclick="refreshCurrentView()" class="text-xs px-3 py-1.5 rounded-xl bg-[#ffffff] dark:bg-[#000000] border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900">
+          <i class="fa-solid fa-rotate-right mr-1"></i>Refresh
+        </button>
+      </div>
+
+      <!-- Main Feed / View Container -->
+      <div id="mainContent" class="space-y-3">
+        <div class="text-center py-12 text-neutral-400">Loading...</div>
+      </div>
+    </main>
+
+    <!-- Right Sidebar (Server Instance Info & Description) -->
+    <aside class="lg:col-span-3 space-y-4">
+      <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm space-y-3">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-brand-500/15 text-brand-500 flex items-center justify-center">
+            <i class="fa-solid fa-server"></i>
+          </div>
+          <div>
+            <h2 class="font-bold text-sm">{{ sitename }}</h2>
+            <div class="text-[11px] text-neutral-500 font-mono">{{ domain }}</div>
+          </div>
+        </div>
+        <p id="instanceDescription" class="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+          {{ site_description }}
+        </p>
+        <div class="grid grid-cols-2 gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800 text-center">
+          <div class="p-2 rounded-xl bg-neutral-100 dark:bg-neutral-900">
+            <div id="statUsers" class="font-bold text-base">-</div>
+            <div class="text-[11px] text-neutral-500"><i class="fa-solid fa-users mr-1"></i>Users</div>
+          </div>
+          <div class="p-2 rounded-xl bg-neutral-100 dark:bg-neutral-900">
+            <div id="statPosts" class="font-bold text-base">-</div>
+            <div class="text-[11px] text-neutral-500"><i class="fa-solid fa-message mr-1"></i>Posts</div>
+          </div>
+        </div>
+        <div class="text-[11px] text-neutral-500 flex items-center gap-1.5">
+          <i class="fa-solid fa-shield-halved text-emerald-500"></i>
+          <span>ActivityPub • 3-day image cache proxy</span>
+        </div>
+      </div>
+
+      <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm space-y-2">
+        <h2 class="font-bold text-sm flex items-center gap-2"><i class="fa-solid fa-circle-info text-brand-500"></i>Server Features</h2>
+        <ul class="text-xs text-neutral-500 dark:text-neutral-400 space-y-1.5">
+          <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Twemoji &amp; FontAwesome UI</li>
+          <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Avatar &amp; Banner image uploads</li>
+          <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Post &amp; user moderation reports</li>
+          <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>WebFinger &amp; NodeInfo 2.0</li>
+        </ul>
+      </div>
+    </aside>
+
+  </div>
+
+  <!-- Auth Modal -->
+  <div id="authModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-md w-full p-6 shadow-xl fade-in">
+      <div class="flex items-center justify-between mb-4">
+        <h2 id="authTitle" class="text-lg font-bold">Sign In</h2>
+        <button onclick="closeAuthModal()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div id="authError" class="hidden mb-3 p-2.5 rounded-xl bg-rose-500/10 text-rose-500 text-xs"></div>
+      <form id="authForm" onsubmit="submitAuth(event)" class="space-y-3">
+        <div>
+          <label class="block text-xs font-medium mb-1">Username</label>
+          <input id="authUsername" type="text" required class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none focus:ring-2 focus:ring-brand-500 text-sm" placeholder="alice" />
+        </div>
+        <div id="registerFields" class="hidden space-y-3">
+          <div>
+            <label class="block text-xs font-medium mb-1">Display Name</label>
+            <input id="authDisplayName" type="text" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none focus:ring-2 focus:ring-brand-500 text-sm" placeholder="Alice ✨" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium mb-1">Email</label>
+            <input id="authEmail" type="email" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none focus:ring-2 focus:ring-brand-500 text-sm" placeholder="alice@example.com" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs font-medium mb-1">Password</label>
+          <input id="authPassword" type="password" required class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none focus:ring-2 focus:ring-brand-500 text-sm" placeholder="••••••" />
+        </div>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm transition">Continue</button>
+      </form>
+      <div class="mt-4 text-center text-xs text-neutral-500">
+        <button id="authSwitchBtn" onclick="switchAuthMode()" class="text-brand-500 hover:underline">Need an account? Register</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Profile Modal (with Avatar & Banner Upload) -->
+  <div id="profileModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-md w-full p-6 shadow-xl fade-in max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold"><i class="fa-solid fa-user-pen mr-2 text-brand-500"></i>Edit Profile</h2>
+        <button onclick="closeProfileModal()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form onsubmit="submitProfileUpdate(event)" class="space-y-4">
+        <div>
+          <label class="block text-xs font-medium mb-1">Banner Image</label>
+          <div class="relative rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 h-24 flex items-center justify-center">
+            <img id="editBannerPreview" src="" class="hidden w-full h-full object-cover" alt="Banner preview" />
+            <label class="cursor-pointer px-3 py-1.5 rounded-lg bg-black/60 text-white text-xs font-medium hover:bg-black/80 transition">
+              <i class="fa-solid fa-camera mr-1"></i>Upload Banner
+              <input id="editBannerFile" type="file" accept="image/*" class="hidden" onchange="uploadProfileImage(this, 'banner')" />
+            </label>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium mb-1">Profile Picture (Avatar)</label>
+          <div class="flex items-center gap-3">
+            <img id="editAvatarPreview" src="/static/default-avatar.svg" class="w-14 h-14 rounded-full object-cover border border-neutral-300 dark:border-neutral-700" alt="Avatar preview" />
+            <label class="cursor-pointer px-3 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-medium">
+              <i class="fa-solid fa-upload mr-1"></i>Upload Avatar
+              <input id="editAvatarFile" type="file" accept="image/*" class="hidden" onchange="uploadProfileImage(this, 'avatar')" />
+            </label>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium mb-1">Display Name</label>
+          <input id="editDisplayName" type="text" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" />
+        </div>
+        <div>
+          <label class="block text-xs font-medium mb-1">Bio</label>
+          <textarea id="editBio" rows="3" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm"></textarea>
+        </div>
+        <div>
+          <label class="block text-xs font-medium mb-1">Or Avatar URL (auto-proxied &amp; cached 3 days)</label>
+          <input id="editAvatarUrl" type="text" placeholder="https://..." class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" />
+        </div>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm">Save Profile</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Report Modal -->
+  <div id="reportModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-md w-full p-6 shadow-xl fade-in">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold text-rose-500"><i class="fa-solid fa-flag mr-2"></i>Submit Report</h2>
+        <button onclick="closeReportModal()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <p id="reportTargetLabel" class="text-xs text-neutral-500 mb-3"></p>
+      <form onsubmit="submitReport(event)" class="space-y-3">
+        <div>
+          <label class="block text-xs font-medium mb-1">Category</label>
+          <select id="reportCategory" class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm border border-neutral-200 dark:border-neutral-800">
+            <option value="spam">Spam or unsolicited promotion</option>
+            <option value="harassment">Harassment or abuse</option>
+            <option value="nsfw">Unmarked NSFW / sensitive content</option>
+            <option value="illegal">Illegal content</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-medium mb-1">Details</label>
+          <textarea id="reportReason" rows="3" required placeholder="Please describe why you are reporting this..." class="w-full px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm"></textarea>
+        </div>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-semibold text-sm">Send Report</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- View Lua Code Modal -->
+  <div id="codeModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-2xl w-full p-6 shadow-xl fade-in">
+      <div class="flex items-center justify-between mb-3">
+        <h2 id="codeModalTitle" class="text-lg font-bold"><i class="fa-solid fa-code mr-2 text-brand-500"></i>Algorithm Lua Source</h2>
+        <button onclick="closeCodeModal()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <p id="codeModalAuthor" class="text-xs text-neutral-500 mb-3"></p>
+      <pre id="codeModalContent" class="p-4 rounded-xl bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-xs font-mono overflow-x-auto max-h-96 whitespace-pre"></pre>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="hidden fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-black text-sm font-medium shadow-lg"></div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

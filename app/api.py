@@ -1,0 +1,890 @@
+"""REST API routes for authentication, posts, timelines, users, follows, media, and notifications."""
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel
+from sqlalchemy import desc, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.activitypub import generate_rsa_keypair
+from app.auth import create_token, get_current_user, get_optional_user, hash_password, verify_password
+from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION, UPLOAD_DIR
+from app.database import get_db
+from app.lua_algo import DEFAULT_LUA_TEMPLATE, rank_posts_with_lua, validate_lua_algorithm
+from app.models import Algorithm, BlockedDomain, Boost, Follow, Like, Media, Notification, Post, Report, User
+
+router = APIRouter(prefix="/api", tags=["api"])
+
+
+# --- Schemas ---
+class RegisterReq(BaseModel):
+    username: str
+    email: str
+    password: str
+    display_name: str = ""
+
+
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
+class ProfileUpdateReq(BaseModel):
+    display_name: Optional[str] = None
+    bio: Optional[str] = None
+    avatar_url: Optional[str] = None
+    header_url: Optional[str] = None
+
+
+class PostCreateReq(BaseModel):
+    content: str
+    content_warning: str = ""
+    visibility: str = "public"
+    in_reply_to_id: Optional[int] = None
+    media_ids: list[int] = []
+
+
+class ReportCreateReq(BaseModel):
+    target_user_id: Optional[int] = None
+    post_id: Optional[int] = None
+    category: str = "other"
+    reason: str
+
+
+class AlgorithmCreateReq(BaseModel):
+    name: str
+    description: str = ""
+    lua_code: str
+    is_public: bool = True
+
+
+class DefederateReq(BaseModel):
+    domain: str
+    reason: str = ""
+
+
+class ReportStatusReq(BaseModel):
+    status: str
+
+
+# --- Helpers ---
+def proxy_img_url(url: str) -> str:
+    if not url:
+        return ""
+    if url.startswith("/") or url.startswith(FEDIWEB):
+        return url
+    from urllib.parse import quote
+    return f"/proxy/image?url={quote(url, safe='')}"
+
+
+def serialize_user(u: User, follower_count: int = 0, following_count: int = 0, is_following: bool = False) -> dict:
+    return {
+        "id": u.id,
+        "username": u.username,
+        "acct": f"{u.username}@{DOMAIN}",
+        "display_name": u.display_name or u.username,
+        "bio": u.bio or "",
+        "avatar_url": proxy_img_url(u.avatar_url) if u.avatar_url else "/static/default-avatar.svg",
+        "header_url": proxy_img_url(u.header_url) if u.header_url else "",
+        "created_at": u.created_at.isoformat() if u.created_at else "",
+        "followers_count": follower_count,
+        "following_count": following_count,
+        "is_following": is_following,
+        "is_admin": bool(u.is_admin),
+        "is_banned": bool(u.is_banned),
+    }
+
+
+async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -> dict:
+    likes_count = (await db.execute(select(func.count(Like.id)).where(Like.post_id == p.id))).scalar() or 0
+    boosts_count = (await db.execute(select(func.count(Boost.id)).where(Boost.post_id == p.id))).scalar() or 0
+    replies_count = (await db.execute(select(func.count(Post.id)).where(Post.in_reply_to_id == p.id))).scalar() or 0
+
+    liked = False
+    boosted = False
+    if current_user:
+        liked = (
+            await db.execute(select(Like).where(Like.post_id == p.id, Like.user_id == current_user.id))
+        ).scalar_one_or_none() is not None
+        boosted = (
+            await db.execute(select(Boost).where(Boost.post_id == p.id, Boost.user_id == current_user.id))
+        ).scalar_one_or_none() is not None
+
+    author = p.author
+    if not author:
+        author = (await db.execute(select(User).where(User.id == p.author_id))).scalar_one()
+
+    media_list = (await db.execute(select(Media).where(Media.post_id == p.id))).scalars().all()
+
+    return {
+        "id": p.id,
+        "content": p.content,
+        "content_warning": p.content_warning or "",
+        "visibility": p.visibility,
+        "in_reply_to_id": p.in_reply_to_id,
+        "created_at": p.created_at.isoformat() if p.created_at else "",
+        "author": {
+            "id": author.id,
+            "username": author.username,
+            "acct": f"{author.username}@{DOMAIN}",
+            "display_name": author.display_name or author.username,
+            "avatar_url": proxy_img_url(author.avatar_url) if author.avatar_url else "/static/default-avatar.svg",
+        },
+        "media": [
+            {"id": m.id, "url": proxy_img_url(m.url), "media_type": m.media_type, "alt_text": m.alt_text}
+            for m in media_list
+        ],
+        "likes_count": likes_count,
+        "boosts_count": boosts_count,
+        "replies_count": replies_count,
+        "liked": liked,
+        "boosted": boosted,
+    }
+
+
+# --- Instance Info ---
+@router.get("/instance")
+async def instance_info(db: AsyncSession = Depends(get_db)):
+    users = (await db.execute(select(func.count(User.id)))).scalar() or 0
+    posts = (await db.execute(select(func.count(Post.id)))).scalar() or 0
+    return {
+        "sitename": SITENAME,
+        "description": SITE_DESCRIPTION,
+        "fediweb": FEDIWEB,
+        "domain": DOMAIN,
+        "users_count": users,
+        "posts_count": posts,
+    }
+
+
+# --- Auth ---
+@router.post("/auth/register")
+async def register(req: RegisterReq, db: AsyncSession = Depends(get_db)):
+    username = req.username.strip().lower()
+    if not re.match(r"^[a-z0-9_]{2,32}$", username):
+        raise HTTPException(400, "Username must be 2-32 lowercase letters, numbers, or underscores")
+    if len(req.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+
+    existing = (
+        await db.execute(select(User).where(or_(User.username == username, User.email == req.email.strip())))
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(409, "Username or email already exists")
+
+    pub, priv = generate_rsa_keypair()
+    base = f"{FEDIWEB}/users/{username}"
+    user = User(
+        username=username,
+        display_name=req.display_name.strip() or username,
+        email=req.email.strip(),
+        password_hash=hash_password(req.password),
+        public_key=pub,
+        private_key=priv,
+        ap_id=base,
+        inbox_url=f"{base}/inbox",
+        outbox_url=f"{base}/outbox",
+        followers_url=f"{base}/followers",
+        following_url=f"{base}/following",
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    token = create_token(user.id)
+    return {"token": token, "user": serialize_user(user)}
+
+
+@router.post("/auth/login")
+async def login(req: LoginReq, db: AsyncSession = Depends(get_db)):
+    user = (await db.execute(select(User).where(User.username == req.username.strip().lower()))).scalar_one_or_none()
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(401, "Invalid username or password")
+    if user.is_banned:
+        raise HTTPException(403, "This account has been banned")
+    token = create_token(user.id)
+    return {"token": token, "user": serialize_user(user)}
+
+
+@router.get("/auth/me")
+async def me(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    fc = (await db.execute(select(func.count(Follow.id)).where(Follow.following_id == current_user.id))).scalar() or 0
+    fgc = (await db.execute(select(func.count(Follow.id)).where(Follow.follower_id == current_user.id))).scalar() or 0
+    return serialize_user(current_user, fc, fgc)
+
+
+@router.put("/auth/me")
+async def update_me(req: ProfileUpdateReq, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    if req.display_name is not None:
+        current_user.display_name = req.display_name.strip()[:128]
+    if req.bio is not None:
+        current_user.bio = req.bio.strip()[:1000]
+    if req.avatar_url is not None:
+        current_user.avatar_url = req.avatar_url.strip()[:512]
+    if req.header_url is not None:
+        current_user.header_url = req.header_url.strip()[:512]
+    await db.commit()
+    await db.refresh(current_user)
+    return serialize_user(current_user)
+
+
+def _save_upload(file: UploadFile, data: bytes, max_mb: int = 10) -> str:
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(400, "Only image uploads are supported")
+    if len(data) > max_mb * 1024 * 1024:
+        raise HTTPException(400, f"Image too large (max {max_mb} MB)")
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    ext = Path(file.filename or "img.png").suffix.lower() or ".png"
+    if ext not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}:
+        ext = ".png"
+    fname = f"{uuid.uuid4().hex}{ext}"
+    Path(UPLOAD_DIR, fname).write_bytes(data)
+    return f"/static/uploads/{fname}"
+
+
+@router.post("/auth/me/avatar")
+async def upload_avatar(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await file.read()
+    url = _save_upload(file, data, max_mb=5)
+    current_user.avatar_url = url
+    await db.commit()
+    await db.refresh(current_user)
+    return serialize_user(current_user)
+
+
+@router.post("/auth/me/banner")
+async def upload_banner(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    data = await file.read()
+    url = _save_upload(file, data, max_mb=10)
+    current_user.header_url = url
+    await db.commit()
+    await db.refresh(current_user)
+    return serialize_user(current_user)
+
+
+# --- Media Upload ---
+@router.post("/media/upload")
+async def upload_media(
+    file: UploadFile = File(...),
+    alt_text: str = Form(""),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(400, "Only image uploads are supported")
+    data = await file.read()
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(400, "Image too large (max 10 MB)")
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    ext = Path(file.filename or "img.png").suffix.lower() or ".png"
+    if ext not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}:
+        ext = ".png"
+    fname = f"{uuid.uuid4().hex}{ext}"
+    Path(UPLOAD_DIR, fname).write_bytes(data)
+
+    url = f"/static/uploads/{fname}"
+    media = Media(url=url, media_type="image", alt_text=alt_text[:512])
+    db.add(media)
+    await db.commit()
+    await db.refresh(media)
+    return {"id": media.id, "url": url, "media_type": media.media_type, "alt_text": media.alt_text}
+
+
+# --- Timelines & Posts ---
+@router.get("/timelines/public")
+async def public_timeline(
+    limit: int = 30,
+    offset: int = 0,
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    posts = (
+        await db.execute(
+            select(Post)
+            .options(selectinload(Post.author))
+            .where(Post.visibility == "public")
+            .order_by(desc(Post.created_at))
+            .offset(offset)
+            .limit(min(limit, 50))
+        )
+    ).scalars().all()
+    return [await serialize_post(p, current_user, db) for p in posts]
+
+
+@router.get("/timelines/home")
+async def home_timeline(
+    limit: int = 30,
+    offset: int = 0,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    following_ids = (
+        await db.execute(select(Follow.following_id).where(Follow.follower_id == current_user.id))
+    ).scalars().all()
+    ids = list(set(following_ids) | {current_user.id})
+    posts = (
+        await db.execute(
+            select(Post)
+            .options(selectinload(Post.author))
+            .where(Post.author_id.in_(ids))
+            .order_by(desc(Post.created_at))
+            .offset(offset)
+            .limit(min(limit, 50))
+        )
+    ).scalars().all()
+    return [await serialize_post(p, current_user, db) for p in posts]
+
+
+@router.post("/posts")
+async def create_post(
+    req: PostCreateReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    content = req.content.strip()
+    if not content and not req.media_ids:
+        raise HTTPException(400, "Post content cannot be empty")
+    if len(content) > 5000:
+        raise HTTPException(400, "Post too long (max 5000 chars)")
+
+    post = Post(
+        author_id=current_user.id,
+        content=content,
+        content_warning=req.content_warning.strip()[:256],
+        visibility=req.visibility if req.visibility in {"public", "unlisted", "followers", "direct"} else "public",
+        in_reply_to_id=req.in_reply_to_id,
+    )
+    db.add(post)
+    await db.commit()
+    await db.refresh(post)
+    post.ap_id = f"{FEDIWEB}/posts/{post.id}"
+    await db.commit()
+
+    # Link uploaded media
+    if req.media_ids:
+        medias = (await db.execute(select(Media).where(Media.id.in_(req.media_ids)))).scalars().all()
+        for m in medias:
+            m.post_id = post.id
+        await db.commit()
+
+    # Notify parent author on reply
+    if req.in_reply_to_id:
+        parent = (await db.execute(select(Post).where(Post.id == req.in_reply_to_id))).scalar_one_or_none()
+        if parent and parent.author_id != current_user.id:
+            db.add(Notification(user_id=parent.author_id, type="reply", from_user_id=current_user.id, post_id=post.id))
+            await db.commit()
+
+    post_loaded = (
+        await db.execute(select(Post).options(selectinload(Post.author)).where(Post.id == post.id))
+    ).scalar_one()
+    return await serialize_post(post_loaded, current_user, db)
+
+
+@router.get("/posts/{post_id}")
+async def get_post(
+    post_id: int,
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    post = (await db.execute(select(Post).options(selectinload(Post.author)).where(Post.id == post_id))).scalar_one_or_none()
+    if not post:
+        raise HTTPException(404, "Post not found")
+    replies = (
+        await db.execute(
+            select(Post).options(selectinload(Post.author)).where(Post.in_reply_to_id == post_id).order_by(Post.created_at)
+        )
+    ).scalars().all()
+    data = await serialize_post(post, current_user, db)
+    data["replies"] = [await serialize_post(r, current_user, db) for r in replies]
+    return data
+
+
+@router.delete("/posts/{post_id}")
+async def delete_post(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+    if not post:
+        raise HTTPException(404, "Post not found")
+    if post.author_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(403, "Not allowed")
+    await db.delete(post)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/posts/{post_id}/like")
+async def toggle_like(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+    if not post:
+        raise HTTPException(404, "Post not found")
+    existing = (
+        await db.execute(select(Like).where(Like.post_id == post_id, Like.user_id == current_user.id))
+    ).scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        liked = False
+    else:
+        db.add(Like(user_id=current_user.id, post_id=post_id))
+        liked = True
+        if post.author_id != current_user.id:
+            db.add(Notification(user_id=post.author_id, type="like", from_user_id=current_user.id, post_id=post_id))
+    await db.commit()
+    count = (await db.execute(select(func.count(Like.id)).where(Like.post_id == post_id))).scalar() or 0
+    return {"liked": liked, "likes_count": count}
+
+
+@router.post("/posts/{post_id}/boost")
+async def toggle_boost(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+    if not post:
+        raise HTTPException(404, "Post not found")
+    existing = (
+        await db.execute(select(Boost).where(Boost.post_id == post_id, Boost.user_id == current_user.id))
+    ).scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        boosted = False
+    else:
+        db.add(Boost(user_id=current_user.id, post_id=post_id))
+        boosted = True
+        if post.author_id != current_user.id:
+            db.add(Notification(user_id=post.author_id, type="boost", from_user_id=current_user.id, post_id=post_id))
+    await db.commit()
+    count = (await db.execute(select(func.count(Boost.id)).where(Boost.post_id == post_id))).scalar() or 0
+    return {"boosted": boosted, "boosts_count": count}
+
+
+# --- Users & Follows ---
+@router.get("/users")
+async def search_users(q: str = "", db: AsyncSession = Depends(get_db)):
+    stmt = select(User).order_by(desc(User.created_at)).limit(20)
+    if q.strip():
+        like_q = f"%{q.strip()}%"
+        stmt = select(User).where(or_(User.username.ilike(like_q), User.display_name.ilike(like_q))).limit(20)
+    users = (await db.execute(stmt)).scalars().all()
+    return [serialize_user(u) for u in users]
+
+
+@router.get("/users/{username}")
+async def get_user_profile(
+    username: str,
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(404, "User not found")
+    fc = (await db.execute(select(func.count(Follow.id)).where(Follow.following_id == user.id))).scalar() or 0
+    fgc = (await db.execute(select(func.count(Follow.id)).where(Follow.follower_id == user.id))).scalar() or 0
+    is_following = False
+    if current_user:
+        is_following = (
+            await db.execute(select(Follow).where(Follow.follower_id == current_user.id, Follow.following_id == user.id))
+        ).scalar_one_or_none() is not None
+    posts = (
+        await db.execute(
+            select(Post).options(selectinload(Post.author)).where(Post.author_id == user.id).order_by(desc(Post.created_at)).limit(30)
+        )
+    ).scalars().all()
+    return {
+        "user": serialize_user(user, fc, fgc, is_following),
+        "posts": [await serialize_post(p, current_user, db) for p in posts],
+    }
+
+
+@router.post("/users/{username}/follow")
+async def toggle_follow(
+    username: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == current_user.id:
+        raise HTTPException(400, "Cannot follow yourself")
+    existing = (
+        await db.execute(select(Follow).where(Follow.follower_id == current_user.id, Follow.following_id == target.id))
+    ).scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        following = False
+    else:
+        db.add(Follow(follower_id=current_user.id, following_id=target.id, accepted=True))
+        following = True
+        db.add(Notification(user_id=target.id, type="follow", from_user_id=current_user.id))
+    await db.commit()
+    fc = (await db.execute(select(func.count(Follow.id)).where(Follow.following_id == target.id))).scalar() or 0
+    return {"following": following, "followers_count": fc}
+
+
+# --- Notifications ---
+@router.get("/notifications")
+async def get_notifications(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    notifs = (
+        await db.execute(
+            select(Notification).where(Notification.user_id == current_user.id).order_by(desc(Notification.created_at)).limit(40)
+        )
+    ).scalars().all()
+    result = []
+    for n in notifs:
+        from_user = None
+        if n.from_user_id:
+            fu = (await db.execute(select(User).where(User.id == n.from_user_id))).scalar_one_or_none()
+            if fu:
+                from_user = {
+                    "username": fu.username,
+                    "display_name": fu.display_name or fu.username,
+                    "avatar_url": proxy_img_url(fu.avatar_url) if fu.avatar_url else "/static/default-avatar.svg",
+                }
+        result.append({
+            "id": n.id,
+            "type": n.type,
+            "from_user": from_user,
+            "post_id": n.post_id,
+            "read": n.read,
+            "created_at": n.created_at.isoformat() if n.created_at else "",
+        })
+    return result
+
+
+@router.post("/notifications/read")
+async def mark_notifications_read(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    notifs = (
+        await db.execute(select(Notification).where(Notification.user_id == current_user.id, Notification.read == False))
+    ).scalars().all()
+    for n in notifs:
+        n.read = True
+    await db.commit()
+    return {"ok": True}
+
+
+# --- Reports ---
+@router.post("/reports")
+async def create_report(
+    req: ReportCreateReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    reason = req.reason.strip()
+    if not reason:
+        raise HTTPException(400, "Report reason is required")
+    if not req.post_id and not req.target_user_id:
+        raise HTTPException(400, "Must specify a post or user to report")
+
+    target_user_id = req.target_user_id
+    if req.post_id:
+        post = (await db.execute(select(Post).where(Post.id == req.post_id))).scalar_one_or_none()
+        if not post:
+            raise HTTPException(404, "Post not found")
+        if not target_user_id:
+            target_user_id = post.author_id
+
+    category = req.category if req.category in {"spam", "harassment", "illegal", "nsfw", "other"} else "other"
+    report = Report(
+        reporter_id=current_user.id,
+        target_user_id=target_user_id,
+        post_id=req.post_id,
+        category=category,
+        reason=reason[:2000],
+    )
+    db.add(report)
+    await db.commit()
+    await db.refresh(report)
+    return {
+        "id": report.id,
+        "category": report.category,
+        "reason": report.reason,
+        "status": report.status,
+        "post_id": report.post_id,
+        "target_user_id": report.target_user_id,
+        "created_at": report.created_at.isoformat() if report.created_at else "",
+    }
+
+
+@router.get("/reports")
+async def list_reports(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(Report).order_by(desc(Report.created_at)).limit(50)
+    if not current_user.is_admin:
+        stmt = stmt.where(Report.reporter_id == current_user.id)
+    reports = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "category": r.category,
+            "reason": r.reason,
+            "status": r.status,
+            "post_id": r.post_id,
+            "target_user_id": r.target_user_id,
+            "created_at": r.created_at.isoformat() if r.created_at else "",
+        }
+        for r in reports
+    ]
+
+
+# --- Custom Lua Algorithms (UGC) ---
+@router.get("/algorithms/template")
+async def get_algorithm_template():
+    return {"lua_code": DEFAULT_LUA_TEMPLATE}
+
+
+@router.get("/algorithms")
+async def list_algorithms(
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(Algorithm).order_by(desc(Algorithm.uses_count), desc(Algorithm.created_at))
+    if current_user:
+        stmt = stmt.where(or_(Algorithm.is_public == True, Algorithm.author_id == current_user.id))
+    else:
+        stmt = stmt.where(Algorithm.is_public == True)
+    algos = (await db.execute(stmt.limit(50))).scalars().all()
+    res = []
+    for a in algos:
+        author = (await db.execute(select(User).where(User.id == a.author_id))).scalar_one_or_none()
+        res.append({
+            "id": a.id,
+            "name": a.name,
+            "description": a.description,
+            "lua_code": a.lua_code,
+            "is_public": a.is_public,
+            "uses_count": a.uses_count,
+            "created_at": a.created_at.isoformat() if a.created_at else "",
+            "author": {
+                "id": author.id if author else 0,
+                "username": author.username if author else "unknown",
+                "display_name": (author.display_name or author.username) if author else "Unknown",
+            },
+        })
+    return res
+
+
+@router.post("/algorithms")
+async def create_algorithm(
+    req: AlgorithmCreateReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    name = req.name.strip()
+    if not name or len(name) > 128:
+        raise HTTPException(400, "Algorithm name must be 1-128 chars")
+    ok, err = validate_lua_algorithm(req.lua_code)
+    if not ok:
+        raise HTTPException(400, err)
+
+    algo = Algorithm(
+        author_id=current_user.id,
+        name=name,
+        description=req.description.strip()[:500],
+        lua_code=req.lua_code,
+        is_public=req.is_public,
+    )
+    db.add(algo)
+    await db.commit()
+    await db.refresh(algo)
+    return {
+        "id": algo.id,
+        "name": algo.name,
+        "description": algo.description,
+        "lua_code": algo.lua_code,
+        "is_public": algo.is_public,
+        "uses_count": algo.uses_count,
+        "created_at": algo.created_at.isoformat() if algo.created_at else "",
+        "author": {"id": current_user.id, "username": current_user.username, "display_name": current_user.display_name or current_user.username},
+    }
+
+
+@router.delete("/algorithms/{algo_id}")
+async def delete_algorithm(
+    algo_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    algo = (await db.execute(select(Algorithm).where(Algorithm.id == algo_id))).scalar_one_or_none()
+    if not algo:
+        raise HTTPException(404, "Algorithm not found")
+    if algo.author_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(403, "Not allowed")
+    await db.delete(algo)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/timelines/algorithm/{algo_id}")
+async def algorithm_timeline(
+    algo_id: int,
+    limit: int = 40,
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    algo = (await db.execute(select(Algorithm).where(Algorithm.id == algo_id))).scalar_one_or_none()
+    if not algo:
+        raise HTTPException(404, "Algorithm not found")
+    if not algo.is_public and (not current_user or algo.author_id != current_user.id):
+        raise HTTPException(403, "Algorithm is private")
+
+    algo.uses_count = (algo.uses_count or 0) + 1
+    await db.commit()
+
+    posts = (
+        await db.execute(
+            select(Post)
+            .options(selectinload(Post.author))
+            .where(Post.visibility == "public")
+            .order_by(desc(Post.created_at))
+            .limit(min(limit, 100))
+        )
+    ).scalars().all()
+    serialized = [await serialize_post(p, current_user, db) for p in posts]
+    return rank_posts_with_lua(serialized, algo.lua_code)
+
+
+# --- Admin Panel API ---
+def _require_admin(user: User):
+    if not user.is_admin:
+        raise HTTPException(403, "Admin privileges required")
+
+
+@router.get("/admin/overview")
+async def admin_overview(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    users = (await db.execute(select(User).order_by(desc(User.created_at)).limit(100))).scalars().all()
+    reports = (await db.execute(select(Report).order_by(desc(Report.created_at)).limit(100))).scalars().all()
+    blocked = (await db.execute(select(BlockedDomain).order_by(desc(BlockedDomain.created_at)))).scalars().all()
+    return {
+        "users": [serialize_user(u) for u in users],
+        "reports": [
+            {
+                "id": r.id,
+                "reporter_id": r.reporter_id,
+                "target_user_id": r.target_user_id,
+                "post_id": r.post_id,
+                "category": r.category,
+                "reason": r.reason,
+                "status": r.status,
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in reports
+        ],
+        "blocked_domains": [
+            {"id": b.id, "domain": b.domain, "reason": b.reason, "created_at": b.created_at.isoformat() if b.created_at else ""}
+            for b in blocked
+        ],
+    }
+
+
+@router.post("/admin/users/{user_id}/ban")
+async def admin_toggle_ban(
+    user_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == current_user.id:
+        raise HTTPException(400, "Cannot ban yourself")
+    target.is_banned = not target.is_banned
+    await db.commit()
+    return {"id": target.id, "username": target.username, "is_banned": target.is_banned}
+
+
+@router.post("/admin/users/{user_id}/promote")
+async def admin_toggle_promote(
+    user_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == current_user.id:
+        raise HTTPException(400, "Cannot demote yourself")
+    target.is_admin = not target.is_admin
+    await db.commit()
+    return {"id": target.id, "username": target.username, "is_admin": target.is_admin}
+
+
+@router.post("/admin/reports/{report_id}/status")
+async def admin_update_report_status(
+    report_id: int,
+    req: ReportStatusReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    rep = (await db.execute(select(Report).where(Report.id == report_id))).scalar_one_or_none()
+    if not rep:
+        raise HTTPException(404, "Report not found")
+    if req.status not in {"open", "resolved", "dismissed"}:
+        raise HTTPException(400, "Invalid status")
+    rep.status = req.status
+    await db.commit()
+    return {"id": rep.id, "status": rep.status}
+
+
+@router.post("/admin/defederate")
+async def admin_defederate(
+    req: DefederateReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    dom = req.domain.strip().lower()
+    if not dom or "." not in dom:
+        raise HTTPException(400, "Valid domain required")
+    existing = (await db.execute(select(BlockedDomain).where(BlockedDomain.domain == dom))).scalar_one_or_none()
+    if existing:
+        raise HTTPException(409, "Domain already defederated")
+    bd = BlockedDomain(domain=dom, reason=req.reason.strip()[:500])
+    db.add(bd)
+    await db.commit()
+    await db.refresh(bd)
+    return {"id": bd.id, "domain": bd.domain, "reason": bd.reason}
+
+
+@router.delete("/admin/defederate/{domain_id}")
+async def admin_undefederate(
+    domain_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin(current_user)
+    bd = (await db.execute(select(BlockedDomain).where(BlockedDomain.id == domain_id))).scalar_one_or_none()
+    if not bd:
+        raise HTTPException(404, "Blocked domain not found")
+    await db.delete(bd)
+    await db.commit()
+    return {"ok": True}

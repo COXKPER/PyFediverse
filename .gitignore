@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+*.db
+static/cache/
+static/uploads/
+venv/
+.venv/
