@@ -1,6 +1,6 @@
 // PyFediverse service worker — version-bumped caching for static assets, media and feeds.
 // Bump CACHE_VERSION to invalidate everything; open tabs then refresh themselves.
-const CACHE_VERSION = 'pyfed-v3';
+const CACHE_VERSION = 'pyfed-v4';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const MEDIA_CACHE = `${CACHE_VERSION}-media`;
 const FEED_CACHE = `${CACHE_VERSION}-feed`;
@@ -19,18 +19,17 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(
-        keys
-          .filter(key => !key.startsWith(CACHE_VERSION))
-          .map(key => caches.delete(key))
-      )
-    ).then(() => self.clients.claim())
-      // A new CACHE_VERSION means stale assets are gone: tell open tabs to reload.
-      .then(() => self.clients.matchAll({ type: 'window' }))
-      .then(clients => clients.forEach(c => c.postMessage('NEW_VERSION')))
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    const stale = keys.filter(key => !key.startsWith(CACHE_VERSION));
+    await Promise.all(stale.map(key => caches.delete(key)));
+    await self.clients.claim();
+    // Only a real upgrade leaves stale caches behind. A first install must not
+    // reload the page: it would tear down the app mid-boot.
+    if (!stale.length) return;
+    const clients = await self.clients.matchAll({ type: 'window' });
+    clients.forEach(c => c.postMessage('NEW_VERSION'));
+  })());
 });
 
 // Cache-first for immutable static assets and media; network-first for API/timeline data.

@@ -199,11 +199,10 @@ async function loadInstanceStats() {
   } catch {}
 }
 
-// Algorithms with is_public are offered as extra feed tabs next to the categories.
+// The API returns public algorithms plus the signed-in user's private algorithms.
 async function loadSiteAlgorithms() {
   try {
-    const algos = await apiFetch('/api/algorithms');
-    siteAlgorithms = algos.filter(a => a.is_public);
+    siteAlgorithms = await apiFetch('/api/algorithms');
     if (feedState.view === 'public' || feedState.view === 'home') renderCategoryTabs();
   } catch {}
 }
@@ -392,8 +391,8 @@ function renderCategoryTabs() {
   const algoTabs = siteAlgorithms.map(a => ({
     algoId: a.id,
     label: a.name,
-    icon: 'fa-code',
-    title: a.description || 'Custom Lua algorithm',
+    icon: a.is_public ? 'fa-code' : 'fa-lock',
+    title: a.is_public ? (a.description || 'Custom Lua algorithm') : (a.description || 'Your private custom algorithm'),
   }));
   const btn = (t, active) => `
     <button onclick="${t.algoId ? `setFeedAlgorithm(${t.algoId})` : `setFeedCategory('${t.key}')`}" ${t.algoId ? `data-algo="${t.algoId}"` : `data-cat="${t.key}"`} ${t.title ? `title="${escapeHtml(t.title)}"` : ''} class="cat-tab shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border transition flex items-center gap-1.5 ${active ? 'bg-brand-500 text-white border-brand-500' : 'border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900'}">
@@ -401,7 +400,9 @@ function renderCategoryTabs() {
     </button>`;
   el.innerHTML = tabs.map(t => btn(t, !feedState.algoId && feedState.category === t.key)).join('')
     + (algoTabs.length
-      ? `<span class="shrink-0 w-px self-stretch bg-neutral-200 dark:bg-neutral-800 mx-1"></span>`
+      ? `<span class="algo-group-label shrink-0 self-center px-1 text-[10px] font-bold uppercase tracking-wider text-neutral-400">
+           <i class="fa-solid fa-wand-magic-sparkles mr-1 text-brand-500"></i>Algorithms
+         </span>`
         + algoTabs.map(t => btn(t, feedState.algoId === t.algoId)).join('')
       : '');
 }
