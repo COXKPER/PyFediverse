@@ -397,6 +397,59 @@ async def get_instance_actor(db: AsyncSession = Depends(get_db)):
     return JSONResponse(content=instance_actor_json(_INSTANCE_PUB), media_type=AP_CONTENT_TYPE)
 
 
+# The instance actor (a Service) advertises inbox/outbox/followers/following
+# under /actor/*; peers fetch these during discovery, so serve them rather than
+# 404. The Service doesn't author posts or have AP followers, so the collections
+# are empty (but well-formed OrderedCollections).
+@router.get("/actor/outbox")
+async def get_instance_outbox():
+    return JSONResponse(
+        content={
+            "@context": AP_CONTEXT,
+            "id": f"{instance_actor_uri()}/outbox",
+            "type": "OrderedCollection",
+            "totalItems": 0,
+            "orderedItems": [],
+        },
+        media_type=AP_CONTENT_TYPE,
+    )
+
+
+@router.get("/actor/followers")
+async def get_instance_followers():
+    return JSONResponse(
+        content={
+            "@context": AP_CONTEXT,
+            "id": f"{instance_actor_uri()}/followers",
+            "type": "OrderedCollection",
+            "totalItems": 0,
+            "orderedItems": [],
+        },
+        media_type=AP_CONTENT_TYPE,
+    )
+
+
+@router.get("/actor/following")
+async def get_instance_following():
+    return JSONResponse(
+        content={
+            "@context": AP_CONTEXT,
+            "id": f"{instance_actor_uri()}/following",
+            "type": "OrderedCollection",
+            "totalItems": 0,
+            "orderedItems": [],
+        },
+        media_type=AP_CONTENT_TYPE,
+    )
+
+
+@router.post("/actor/inbox")
+async def post_instance_inbox(request: Request):
+    """The instance actor accepts activities (e.g. a peer's Undo or interaction
+    targeting the Service itself) and acknowledges receipt."""
+    return Response(status_code=202)
+
+
 @router.get("/users/{username}")
 async def get_actor(username: str, request: Request, db: AsyncSession = Depends(get_db)):
     user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()

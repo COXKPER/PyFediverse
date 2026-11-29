@@ -103,6 +103,15 @@ def main() -> int:
         assert hm.status_code == 200, "host-meta must exist"
         assert "webfinger" in hm.text and "lrdd" in hm.text, "host-meta must link to webfinger"
 
+        # The instance actor advertises /actor/{outbox,followers,following} and
+        # an inbox; peers fetch these during discovery, so they must not 404.
+        for coll in ("outbox", "followers", "following"):
+            r = c.get(f"/actor/{coll}", headers={"Accept": "application/activity+json"})
+            assert r.status_code == 200, f"/actor/{coll} should 200, got {r.status_code}"
+            assert r.json().get("type") == "OrderedCollection", f"/actor/{coll} not a collection"
+        ri = c.post("/actor/inbox", json={}, headers={"Content-Type": "application/activity+json"})
+        assert ri.status_code == 202, f"/actor/inbox POST should 202, got {ri.status_code}"
+
         # Local follow is accepted immediately.
         lf = c.post(f"/api/users/bo{suffix}/follow", headers=ah)
         assert lf.status_code == 200 and lf.json()["following"] is True
