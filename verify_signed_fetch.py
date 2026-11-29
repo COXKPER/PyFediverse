@@ -80,6 +80,17 @@ def main() -> int:
     assert "host date" in headers["Signature"] or "date" in headers["Signature"], headers["Signature"]
     assert "algorithm=\"rsa-sha256\"" in headers["Signature"]
 
+    # 2b. The POST (delivery) path also signs (request-target) host date digest;
+    # the digest line must be included without breaking the tuple unpack.
+    from app.activitypub import sign_request
+    inbox_url = "https://social.example.social/inbox"
+    post_body = b'{"type":"Follow"}'
+    post_headers = sign_request(signer["private_key_pem"], signer["key_id"], "POST", inbox_url, post_body)
+    assert post_headers.get("Digest", "").startswith("SHA-256="), "POST must attach a Digest"
+    assert "digest" in post_headers["Signature"], "POST signature must cover digest"
+    # Reuse the verifier against the served key later; here confirm the raw string builds.
+    # The tuple-splice regression (too many values to unpack) would throw above.
+
     # 3. Fetch our own /actor over HTTP and confirm the served key verifies the signature.
     with httpx.Client(base_url=BASE, timeout=20) as c:
         actor_resp = c.get("/actor", headers={"Accept": "application/activity+json"})

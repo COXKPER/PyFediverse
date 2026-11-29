@@ -144,7 +144,7 @@ def sign_request(private_key_pem: str, key_id: str, method: str, target_url: str
         ("(request-target)", f"{method.lower()} {path}"),
         ("host", host),
         ("date", date_str),
-        *((["digest", digest] if digest else [])),
+        *((("digest", digest),) if digest else ()),
     ])
 
     priv = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
