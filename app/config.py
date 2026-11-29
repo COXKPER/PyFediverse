@@ -9,6 +9,34 @@ SITE_DESCRIPTION = os.getenv(
     "A friendly, open-source Python ActivityPub Fediverse server for sharing posts, media, and connecting across the decentralized web.",
 )
 FEDIWEB = os.getenv("FEDIWEB", "http://localhost:8000").rstrip("/")
+
+# Federation needs a public, HTTPS-reachable base URL. localhost/private hosts
+# are fine for local/dev instances but mean no remote server can ever reach us:
+# WebFinger/actor/inbox all advertise FEDIWEB-based URLs and the outbound fetch
+# guard refuses to talk to those hosts, so federation silently breaks. Compute a
+# flag so the admin UI can warn, and log loudly (don't hard-fail: local dev +
+# the verify harness legitimately run on localhost).
+try:
+    from urllib.parse import urlparse as _u
+    _fedi_parsed = _u(FEDIWEB)
+    _fedi_host = (_fedi_parsed.hostname or "").lower()
+    FEDIWEB_IS_PUBLIC = bool(
+        _fedi_parsed.scheme.startswith("http")
+        and _fedi_host
+        and _fedi_host not in {"localhost", "127.0.0.1", "::1"}
+        and not _fedi_host.startswith(("10.", "192.168.", "172.16.", "172.31.", "169.254."))
+        and not _fedi_host.endswith(".local")
+    )
+    if not FEDIWEB_IS_PUBLIC:
+        print(
+            "PyFediverse WARNING: FEDIWEB is not a public URL "
+            f"({FEDIWEB!r}); remote instances cannot reach this server, so "
+            "federation will not work. Set FEDIWEB to your real public domain "
+            "(e.g. https://social.example.com) in .env for internet federation."
+        )
+except Exception:
+    FEDIWEB_IS_PUBLIC = False
+
 JWT_PRIVATE_TOKEN = os.getenv("JWT_PRIVATE_TOKEN", "change-me")
 if JWT_PRIVATE_TOKEN.startswith("change-me") or len(JWT_PRIVATE_TOKEN) < 32:
     raise RuntimeError(

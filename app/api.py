@@ -170,7 +170,13 @@ def proxy_img_url(url: str) -> str:
     return f"/proxy/image?url={quote(url, safe='')}"
 
 
-def serialize_user(u: User, follower_count: int = 0, following_count: int = 0, is_following: bool = False) -> dict:
+def serialize_user(
+    u: User,
+    follower_count: int = 0,
+    following_count: int = 0,
+    is_following: bool = False,
+    follow_pending: bool = False,
+) -> dict:
     return {
         "id": u.id,
         "username": u.username,
@@ -183,6 +189,7 @@ def serialize_user(u: User, follower_count: int = 0, following_count: int = 0, i
         "followers_count": follower_count,
         "following_count": following_count,
         "is_following": is_following,
+        "follow_pending": follow_pending,
         "is_admin": bool(u.is_admin),
         "is_banned": bool(u.is_banned),
         "is_remote": bool(u.is_remote),
@@ -277,11 +284,14 @@ async def push_notify(db: AsyncSession, user_id: int, title: str, body: str, url
 async def instance_info(db: AsyncSession = Depends(get_db)):
     users = (await db.execute(select(func.count(User.id)))).scalar() or 0
     posts = (await db.execute(select(func.count(Post.id)))).scalar() or 0
+    from app.config import FEDIWEB_IS_PUBLIC
+
     return {
         "sitename": SITENAME,
         "description": SITE_DESCRIPTION,
         "fediweb": FEDIWEB,
         "domain": DOMAIN,
+        "federation_ok": FEDIWEB_IS_PUBLIC,
         "users_count": users,
         "posts_count": posts,
         "appearance": await get_appearance(db),
@@ -844,16 +854,19 @@ async def get_user_profile(
     fc = (await db.execute(select(func.count(Follow.id)).where(Follow.following_id == user.id))).scalar() or 0
     fgc = (await db.execute(select(func.count(Follow.id)).where(Follow.follower_id == user.id))).scalar() or 0
     is_following = False
+    follow_pending = False
     if current_user:
-        is_following = (
+        follow_row = (
             await db.execute(select(Follow).where(Follow.follower_id == current_user.id, Follow.following_id == user.id))
-        ).scalar_one_or_none() is not None
+        ).scalar_one_or_none()
+        is_following = follow_row is not None and follow_row.accepted
+        follow_pending = follow_row is not None and not follow_row.accepted
 
     if user.is_remote:
         # Remote accounts have no local posts; show their outbox live instead.
         remote_posts = await fetch_remote_outbox(user.outbox_url, signer=current_user)
         return {
-            "user": serialize_user(user, fc, fgc, is_following),
+            "user": serialize_user(user, fc, fgc, is_following, follow_pending),
             "posts": [],
             "remote_posts": remote_posts,
         }
@@ -912,8 +925,26 @@ async def toggle_follow(
     if existing:
         await db.delete(existing)
         following = False
+        # Tell the remote we're no longer following (Undo(Follow)).
+        if target.is_remote and target.inbox_url and existing.ap_id:
+            from app.activitypub import deliver_activity
+
+            undo_act = {
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": f"{FEDIWEB}/users/{current_user.username}#undo-{uuid.uuid4().hex}",
+                "type": "Undo",
+                "actor": f"{FEDIWEB}/users/{current_user.username}",
+                "object": {
+                    "id": existing.ap_id,
+                    "type": "Follow",
+                    "actor": f"{FEDIWEB}/users/{current_user.username}",
+                    "object": target.ap_id or target.username,
+                },
+            }
+            await deliver_activity(current_user, target.inbox_url, undo_act)
     else:
-        db.add(Follow(follower_id=current_user.id, following_id=target.id, accepted=True))
+        # Outbound remote follow: mark pending until the remote server Accepts.
+        db.add(Follow(follower_id=current_user.id, following_id=target.id, accepted=not target.is_remote))
         following = True
         db.add(Notification(user_id=target.id, type="follow", from_user_id=current_user.id))
         await push_notify(
@@ -932,7 +963,24 @@ async def toggle_follow(
                 "actor": f"{FEDIWEB}/users/{current_user.username}",
                 "object": target.ap_id or target.username,
             }
-            await deliver_activity(current_user, target.inbox_url, follow_act)
+            ok = await deliver_activity(current_user, target.inbox_url, follow_act)
+            if not ok:
+                # The remote never got our Follow; don't pretend we're following.
+                await db.rollback()
+                raise HTTPException(
+                    502,
+                    "Could not reach the remote server to send the follow request. "
+                    "Check that the instance is up and reachable, and that your FEDIWEB URL is public.",
+                )
+            row = (
+                await db.execute(
+                    select(Follow).where(
+                        Follow.follower_id == current_user.id, Follow.following_id == target.id
+                    )
+                )
+            ).scalar_one_or_none()
+            if row:
+                row.ap_id = follow_act["id"]
     await db.commit()
     fc = (await db.execute(select(func.count(Follow.id)).where(Follow.following_id == target.id))).scalar() or 0
     return {"following": following, "followers_count": fc}

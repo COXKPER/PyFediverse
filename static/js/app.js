@@ -1427,7 +1427,7 @@ async function openProfile(username) {
     const followBtn = isSelf
       ? `<button onclick="openEditProfile()" class="px-4 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold"><i class="fa-solid fa-pen-to-square mr-1"></i>Edit Profile</button>`
       : `<div class="flex items-center gap-2">
-           <button onclick="toggleFollow('${escapeHtml(u.username)}')" id="followBtn" class="px-4 py-1.5 rounded-xl ${u.is_following ? 'bg-neutral-200 dark:bg-neutral-800' : 'bg-brand-500 text-white'} text-xs font-semibold">${u.is_following ? 'Following ✓' : 'Follow +'}</button>
+           <button onclick="toggleFollow('${escapeHtml(u.username)}')" id="followBtn" class="px-4 py-1.5 rounded-xl ${u.is_following ? 'bg-neutral-200 dark:bg-neutral-800' : 'bg-brand-500 text-white'} text-xs font-semibold">${u.is_following ? 'Following ✓' : (u.follow_pending ? 'Requested ⏳' : 'Follow +')}</button>
            <button onclick="openReportModal({ userId: ${u.id}, label: 'Reporting user @${escapeHtml(u.username)}' })" class="px-2.5 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 text-neutral-500 hover:text-rose-500 text-xs" title="Report user"><i class="fa-regular fa-flag"></i></button>
          </div>`;
 

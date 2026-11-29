@@ -164,20 +164,27 @@ def sign_request(private_key_pem: str, key_id: str, method: str, target_url: str
     return headers
 
 
-async def deliver_activity(user: User, target_inbox: str, activity: dict):
+async def deliver_activity(user: User, target_inbox: str, activity: dict) -> bool:
+    """Sign and deliver an activity to an inbox. Returns True iff the remote
+    responded 2xx (the delivery itself succeeded; it does not imply acceptance
+    of the activity)."""
     if not user.private_key or not target_inbox:
-        return
+        return False
     body = json.dumps(activity).encode("utf-8")
     key_id = f"{FEDIWEB}/users/{user.username}#main-key"
-    headers = sign_request(user.private_key, key_id, "POST", target_inbox, body)
+    try:
+        headers = sign_request(user.private_key, key_id, "POST", target_inbox, body)
+    except Exception:
+        return False
     headers["Content-Type"] = AP_CONTENT_TYPE
     headers["Accept"] = AP_CONTENT_TYPE
     try:
         await ensure_public_url(target_inbox)
         async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(target_inbox, content=body, headers=headers)
+            resp = await client.post(target_inbox, content=body, headers=headers)
+        return 200 <= resp.status_code < 300
     except Exception:
-        pass
+        return False
 
 
 async def deliver_to_followers(db, user: User, activity: dict, story=None):
@@ -473,6 +480,61 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
                             await deliver_activity(user, inbox, accept_act)
             except Exception:
                 pass
+        return Response(status_code=202)
+
+    if act_type in {"Accept", "Reject"}:
+        # A remote server answered our outbound Follow. Mark the pending follow
+        # as accepted (Accept) or drop it (Reject). The Follow's object is the
+        # remote actor's "ap_id", so match the follow row by following_id.
+        raw = activity.get("object")
+        obj_id = raw.get("id", "") if isinstance(raw, dict) else (raw or "")
+        follow_ap_id = str(obj_id)
+        row = None
+        if follow_ap_id:
+            row = (
+                await db.execute(select(Follow).where(Follow.ap_id == follow_ap_id))
+            ).scalar_one_or_none()
+        if row is None and isinstance(raw, dict) and raw.get("actor"):
+            # The Follow we sent had object=actor.ap_id; in the reply the object
+            # echoes the full Follow activity. Match by recipient actor instead.
+            target_uri = raw.get("actor") or ""
+            target_user = (
+                await db.execute(select(User).where(User.ap_id == target_uri))
+            ).scalar_one_or_none()
+            if target_user:
+                row = (
+                    await db.execute(
+                        select(Follow).where(Follow.following_id == target_user.id)
+                    )
+                ).scalar_one_or_none()
+        if row:
+            if act_type == "Accept":
+                row.accepted = True
+            else:
+                await db.delete(row)
+            await db.commit()
+        return Response(status_code=202)
+
+    if act_type == "Undo":
+        # Undo(Follow): a remote actor is no longer following us. Remove any
+        # follower row they had on this local user.
+        inner = activity.get("object") or {}
+        if isinstance(inner, dict) and inner.get("type") in {"Follow", "Like", "Announce"}:
+            if inner.get("type") == "Follow" and actor_uri:
+                remote = (
+                    await db.execute(select(User).where(User.ap_id == actor_uri))
+                ).scalar_one_or_none()
+                if remote:
+                    follow_row = (
+                        await db.execute(
+                            select(Follow).where(
+                                Follow.follower_id == remote.id, Follow.following_id == user.id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if follow_row:
+                        await db.delete(follow_row)
+                        await db.commit()
         return Response(status_code=202)
 
     if act_type == "Like":
