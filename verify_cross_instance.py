@@ -81,6 +81,32 @@ async def main() -> int:
             stored_author = (await db.execute(select(User).where(User.ap_id == activity["actor"]))).scalar_one_or_none() or alice
             assert stored.author_id in (alice.id, stored_author.id)
 
+    # Reply to a *remote* parent: the Create must carry the remote note's real
+    # id in inReplyTo so the peer can thread it (not our own /posts/{id} URL).
+    remote_note_id = f"https://b{suffix}.example/users/bob/posts/9"
+    async with async_session() as db:
+        parent = Post(
+            author_id=bob.id, content="remote parent", visibility="public",
+            category="general", ap_id=remote_note_id,
+        )
+        db.add(parent)
+        await db.flush()
+        await db.commit()
+        parent_id = parent.id
+        alice = (await db.execute(select(User).where(User.username == f"alice{suffix}"))).scalar_one()
+        reply = Post(
+            author_id=alice.id, content="hi from over here", visibility="public",
+            category="general", in_reply_to_id=parent_id, ap_id=f"https://zap.ai.id/posts/reply-{suffix}",
+        )
+        db.add(reply)
+        await db.commit()
+        await db.refresh(reply)
+        CAPTURED.clear()
+        await ap.deliver_create(db, alice, reply)
+    sent = [x for x in CAPTURED if x[1] == remote_inbox and x[2].get("type") == "Create"]
+    assert len(sent) == 1, CAPTURED
+    assert sent[0][2]["object"]["inReplyTo"] == remote_note_id, sent[0][2]["object"].get("inReplyTo")
+
     print("verify_cross_instance: OK")
     return 0
 

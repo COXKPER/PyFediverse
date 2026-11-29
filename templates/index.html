@@ -115,7 +115,7 @@
 
         <nav class="space-y-1">
           <button onclick="navTo('public'); toggleMobileMenu(false)" data-nav="public" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
-            <i class="fa-solid fa-earth-americas w-5 text-center"></i> <span>Local &amp; Public</span>
+            <i class="fa-solid fa-earth-americas w-5 text-center"></i> <span>Home</span>
           </button>
           <button onclick="navTo('home'); toggleMobileMenu(false)" data-nav="home" class="nav-btn auth-only hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
             <i class="fa-solid fa-house w-5 text-center"></i> <span>Home Feed</span>
@@ -197,6 +197,7 @@
       <div id="feedTabs" class="hidden space-y-2">
         <div class="flex items-center justify-between gap-2 text-xs">
           <div class="flex gap-1 p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-900">
+            <button onclick="setFeedScope('all')" data-feed-scope="all" class="feed-scope-btn px-2.5 py-1 rounded-md">All</button>
             <button onclick="setFeedScope('local')" data-feed-scope="local" class="feed-scope-btn px-2.5 py-1 rounded-md">Local</button>
             <button onclick="setFeedScope('federated')" data-feed-scope="federated" class="feed-scope-btn px-2.5 py-1 rounded-md">Federated</button>
           </div>
@@ -690,7 +691,7 @@
   <!-- Toast -->
   <div id="toast" class="hidden fixed bottom-24 lg:bottom-5 right-5 z-50 max-w-xs px-4 py-2.5 rounded-xl text-neutral-100 text-sm font-medium shadow-lg"></div>
 
-  <script src="/static/js/app.js?v=20261129c"></script>
+  <script src="/static/js/app.js?v=20261129d"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));

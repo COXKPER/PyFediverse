@@ -45,6 +45,18 @@ from app.models import (
 
 router = APIRouter(prefix="/api", tags=["api"])
 
+
+def acct_str(u) -> str:
+    """Canonical @handle for a user. Local: name@our domain. Remote: always
+    keep the @domain (some remote rows store it, some store a bare name)."""
+    if not u.is_remote:
+        return f"{u.username}@{DOMAIN}"
+    name = u.username
+    if "@" in name or not u.remote_domain:
+        return name
+    return f"{name}@{u.remote_domain}"
+
+
 CATEGORIES = ["general", "gaming", "tech", "music", "art", "news", "sports", "food", "science", "nsfw"]
 DEFAULT_APPEARANCE = {
     "brand_500": "#6366f1",
@@ -180,7 +192,7 @@ def serialize_user(
     return {
         "id": u.id,
         "username": u.username,
-        "acct": u.username if u.is_remote else f"{u.username}@{DOMAIN}",
+        "acct": acct_str(u),
         "display_name": u.display_name or u.username,
         "bio": u.bio or "",
         "avatar_url": proxy_img_url(u.avatar_url) if u.avatar_url else "/static/default-avatar.svg",
@@ -234,7 +246,7 @@ async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -
         "author": {
             "id": author.id,
             "username": author.username,
-            "acct": f"{author.username}@{DOMAIN}",
+            "acct": acct_str(author),
             "display_name": author.display_name or author.username,
             "avatar_url": proxy_img_url(author.avatar_url) if author.avatar_url else "/static/default-avatar.svg",
         },
@@ -453,7 +465,7 @@ async def export_account(current_user: User = Depends(get_current_user), db: Asy
         "exported_at": datetime.datetime.utcnow().isoformat(),
         "account": {
             "username": current_user.username,
-            "acct": current_user.username if current_user.is_remote else f"{current_user.username}@{DOMAIN}",
+            "acct": acct_str(current_user),
             "display_name": current_user.display_name,
             "bio": current_user.bio,
             "avatar_url": current_user.avatar_url,
@@ -554,6 +566,7 @@ async def public_timeline(
         stmt = stmt.join(User, User.id == Post.author_id).where(User.is_remote.is_(False))
     elif scope == "federated":
         stmt = stmt.join(User, User.id == Post.author_id).where(User.is_remote.is_(True))
+    # scope == "all" (default): no filter, local + federated together.
     if category and category in CATEGORIES:
         stmt = stmt.where(Post.category == category)
     if replies == "exclude":

@@ -43,6 +43,10 @@ class Post(Base):
     visibility = Column(String(20), default="public")  # public, unlisted, followers, direct
     category = Column(String(32), default="general", index=True)
     in_reply_to_id = Column(Integer, ForeignKey("posts.id"), nullable=True)
+    # AP id of the note being replied to. Set for replies to remote posts we
+    # never ingested; inReplyTo must carry it verbatim or the peer cannot thread
+    # the reply.
+    in_reply_to_ap_id = Column(String(512), default="")
     ap_id = Column(String(512), default="", index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)

@@ -330,7 +330,7 @@ async def deliver_create(db, author: User, post: Post):
     (and to a remote parent author's inbox when this is a reply). This is what
     makes local posts (and replies) appear on remote servers like Mastodon."""
     actor_id = f"{FEDIWEB}/users/{author.username}"
-    note = note_json(post, author)
+    note = note_json(post, author, await reply_target_ap_id(db, post))
     create = {
         "@context": [
             "https://www.w3.org/ns/activitystreams",
@@ -460,7 +460,7 @@ def actor_json(user: User) -> dict:
     return data
 
 
-def note_json(post: Post, author: User) -> dict:
+def note_json(post: Post, author: User, in_reply_to: str = "") -> dict:
     note_id = post.ap_id or f"{FEDIWEB}/posts/{post.id}"
     actor_id = f"{FEDIWEB}/users/{author.username}"
     to = ["https://www.w3.org/ns/activitystreams#Public"] if post.visibility == "public" else [f"{actor_id}/followers"]
@@ -478,9 +478,26 @@ def note_json(post: Post, author: User) -> dict:
     if post.content_warning:
         obj["summary"] = post.content_warning
         obj["sensitive"] = True
-    if post.in_reply_to_id:
-        obj["inReplyTo"] = f"{FEDIWEB}/posts/{post.in_reply_to_id}"
+    if in_reply_to:
+        obj["inReplyTo"] = in_reply_to
     return obj
+
+
+async def reply_target_ap_id(db, post: Post) -> str:
+    """AP id of the note `post` replies to, for inReplyTo.
+
+    A remote parent's real id is essential: Mastodon/GoToSocial match replies to
+    their thread by that id, so pointing it at our own /posts/{id} silently drops
+    the reply.
+    """
+    if post.in_reply_to_ap_id:
+        return post.in_reply_to_ap_id
+    if not post.in_reply_to_id:
+        return ""
+    parent = (await db.execute(select(Post).where(Post.id == post.in_reply_to_id))).scalar_one_or_none()
+    if not parent:
+        return ""
+    return parent.ap_id or f"{FEDIWEB}/posts/{parent.id}"
 
 
 def story_note_json(story, author: User) -> dict:
@@ -694,7 +711,7 @@ async def get_outbox(username: str, db: AsyncSession = Depends(get_db)):
             "actor": f"{FEDIWEB}/users/{user.username}",
             "published": p.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "to": ["https://www.w3.org/ns/activitystreams#Public"],
-            "object": note_json(p, user),
+            "object": note_json(p, user, await reply_target_ap_id(db, p)),
         }
         for p in posts
     ]
@@ -1089,6 +1106,9 @@ async def _ingest_remote_note(db, local_user: User, note: dict, activity: dict):
         visibility="public",
         category="general",
         in_reply_to_id=in_reply_id,
+        # Remember the remote parent's real AP id so a local reply to it can
+        # emit the correct inReplyTo and the remote peer can thread it.
+        in_reply_to_ap_id=in_reply if isinstance(in_reply, str) else "",
         ap_id=note_id,
     )
     db.add(post)

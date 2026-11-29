@@ -672,7 +672,7 @@ async function navTo(view) {
       view,
       category: '',
       algoId: null,
-      scope: 'local',
+      scope: 'all',
       replies: view === 'public' ? storedReplyFilter() : 'include',
       offset: 0,
       loading: false,
@@ -777,7 +777,7 @@ function renderReplyFilter() {
 function renderFeedTitle() {
   const titleEl = document.getElementById('viewTitle');
   if (!titleEl) return;
-  const label = feedState.scope === 'federated' ? 'Federated Timeline' : 'Local Timeline';
+  const label = feedState.scope === 'federated' ? 'Federated Timeline' : feedState.scope === 'local' ? 'Local Timeline' : 'Home Timeline';
   titleEl.innerHTML = `<i class="fa-solid fa-earth-americas mr-2 text-brand-500"></i>${label}`;
 }
 
