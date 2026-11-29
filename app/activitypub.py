@@ -314,6 +314,28 @@ async def webfinger(resource: str, db: AsyncSession = Depends(get_db)):
     username, domain = acct.split("@", 1)
     if domain != DOMAIN:
         raise HTTPException(404, "Domain mismatch")
+
+    # The instance actor (used to sign anonymous fetches) isn't a DB row; it
+    # lives at /actor. Peer servers routinely resolve acct:actor@domain to find
+    # it, so answer with a JRD pointing at /actor.
+    if username == INSTANCE_USERNAME:
+        base = instance_actor_uri()
+        return JSONResponse(
+            content={
+                "subject": f"acct:{INSTANCE_USERNAME}@{DOMAIN}",
+                "aliases": [base],
+                "links": [
+                    {"rel": "self", "type": AP_CONTENT_TYPE, "href": base},
+                    {
+                        "rel": "http://webfinger.net/rel/profile-page",
+                        "type": "text/html",
+                        "href": f"{FEDIWEB}/@{INSTANCE_USERNAME}",
+                    },
+                ],
+            },
+            media_type="application/jrd+json",
+        )
+
     user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
     if not user:
         raise HTTPException(404, "User not found")
@@ -329,6 +351,20 @@ async def webfinger(resource: str, db: AsyncSession = Depends(get_db)):
         },
         media_type="application/jrd+json",
     )
+
+
+@router.get("/.well-known/host-meta")
+async def host_meta():
+    """RFC 6415 / XRDS discovery. Mastodon & GoToSocial probe this as a fallback
+    to locate the WebFinger endpoint."""
+    wf = f"{FEDIWEB}/.well-known/webfinger?resource={{uri}}"
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">'
+        f'<Link rel="lrdd" type="application/jrd+json" template="{wf.replace("&", "&amp;")}"/>'
+        "</XRD>"
+    )
+    return Response(content=xml, media_type="application/xrd+xml")
 
 
 @router.get("/.well-known/nodeinfo")

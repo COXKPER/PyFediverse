@@ -92,6 +92,17 @@ def main() -> int:
         inst_fediweb = inst["fediweb"]
         follow_ap_id = f"{inst_fediweb}/users/al{suffix}#follow-{suffix}"
 
+        # Discovery (interop with Mastodon/GoToSocial): instance actor must be
+        # resolvable via WebFinger and host-meta must serve an lrdd template.
+        wf = c.get("/.well-known/webfinger", params={"resource": f"acct:actor@{inst['domain']}"}, headers={"Accept": "application/jrd+json"})
+        assert wf.status_code == 200, f"webfinger for instance actor should 200, got {wf.status_code}"
+        jrd = wf.json()
+        assert any(l.get("rel") == "self" for l in jrd.get("links", [])), "webfinger must advertise a self link"
+        assert jrd["subject"].startswith("acct:actor@"), jrd
+        hm = c.get("/.well-known/host-meta", headers={"Accept": "application/xrd+xml"})
+        assert hm.status_code == 200, "host-meta must exist"
+        assert "webfinger" in hm.text and "lrdd" in hm.text, "host-meta must link to webfinger"
+
         # Local follow is accepted immediately.
         lf = c.post(f"/api/users/bo{suffix}/follow", headers=ah)
         assert lf.status_code == 200 and lf.json()["following"] is True
