@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import DOMAIN, FEDIWEB
 from app.models import BlockedDomain, User
+from app.netguard import BlockedURL, safe_get
 
 AP_ACCEPT = 'application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -69,9 +70,9 @@ async def webfinger_actor(acct: str) -> str:
     username, domain = parts
     url = f"https://{domain}/.well-known/webfinger?resource=acct:{quote(username)}@{quote(domain)}"
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
-            resp = await client.get(url, headers={"Accept": "application/jrd+json, application/json"})
-    except httpx.HTTPError as exc:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await safe_get(client, url, headers={"Accept": "application/jrd+json, application/json"})
+    except (httpx.HTTPError, BlockedURL) as exc:
         raise FederationError(f"Could not reach {domain}") from exc
     if resp.status_code != 200:
         raise FederationError(f"{domain} did not answer WebFinger (HTTP {resp.status_code})")
@@ -92,11 +93,11 @@ async def fetch_actor(actor_url: str, signer=None) -> dict:
     needed by instances that enforce authorized fetch."""
     headers = {"Accept": AP_ACCEPT}
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
-            resp = await client.get(actor_url, headers=headers)
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await safe_get(client, actor_url, headers=headers)
             if resp.status_code in (401, 403) and signer is not None:
                 resp = await _signed_get(client, actor_url, signer)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, BlockedURL) as exc:
         raise FederationError("Could not fetch that account") from exc
     if resp.status_code in (401, 403):
         raise FederationError(
@@ -118,13 +119,13 @@ async def _signed_get(client, url: str, signer) -> "httpx.Response":
     from app.activitypub import sign_headers
 
     if not signer or not signer.private_key:
-        return await client.get(url, headers={"Accept": AP_ACCEPT})
+        return await safe_get(client, url, headers={"Accept": AP_ACCEPT})
     body = b""
     key_id = f"{FEDIWEB}/users/{signer.username}#main-key"
     headers = sign_headers(signer.private_key, key_id, "GET", url, body)
     headers.pop("Digest", None)
     headers.pop("Content-Type", None)
-    return await client.get(url, headers=headers)
+    return await safe_get(client, url, headers=headers)
 
 
 def _actor_image(actor: dict, key: str) -> str:
@@ -238,11 +239,11 @@ async def fetch_remote_outbox(actor_outbox: str, limit: int = 20, signer=None) -
 
 async def _get_json(url: str, signer=None):
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
-            resp = await client.get(url, headers={"Accept": AP_ACCEPT})
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await safe_get(client, url, headers={"Accept": AP_ACCEPT})
             if resp.status_code in (401, 403) and signer is not None:
                 resp = await _signed_get(client, url, signer)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, BlockedURL):
         return None
     if resp.status_code != 200:
         return None
@@ -264,13 +265,14 @@ async def search_remote(query: str, limit: int = 10) -> list:
     seen = set()
     for domain in directory_domains():
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=8) as client:
-                resp = await client.get(
+            async with httpx.AsyncClient(timeout=8) as client:
+                resp = await safe_get(
+                    client,
                     f"https://{domain}/api/v2/search",
                     params={"q": query, "type": "accounts", "limit": limit, "resolve": "false"},
                     headers={"Accept": "application/json"},
                 )
-        except httpx.HTTPError:
+        except (httpx.HTTPError, BlockedURL):
             continue
         if resp.status_code != 200:
             continue

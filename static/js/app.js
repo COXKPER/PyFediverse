@@ -681,7 +681,7 @@ async function submitPost() {
     document.getElementById('charCount').textContent = '0 / 5000';
     uploadedMedia = [];
     document.getElementById('mediaPreview').innerHTML = '';
-    clearReply();
+    closeComposer();
     showToast('Posted! 🚀');
     await refreshCurrentView();
   } catch (e) {
@@ -726,11 +726,23 @@ async function deletePost(postId) {
   }
 }
 
+function openComposer() {
+  if (!currentUser) return openAuthModal('login');
+  document.getElementById('composeModal').classList.remove('hidden');
+  document.getElementById('postContent').focus();
+}
+
+function closeComposer() {
+  document.getElementById('composeModal').classList.add('hidden');
+  clearReply();
+}
+
 function startReply(postId, username) {
   if (!currentUser) return openAuthModal('login');
   replyToPostId = postId;
   document.getElementById('replyBanner').classList.remove('hidden');
   document.getElementById('replyBannerText').textContent = `Replying to @${username}`;
+  document.getElementById('composeModal').classList.remove('hidden');
   document.getElementById('postContent').focus();
 }
 
@@ -873,6 +885,14 @@ async function openProfile(username) {
     html += data.posts.length
       ? data.posts.map(renderPostCard).join('')
       : '';
+    const ownIds = new Set(data.posts.map(p => p.id));
+    const boosted = (data.boosted || []).filter(p => !ownIds.has(p.id));
+    if (!u.is_remote && boosted.length) {
+      html += `<div class="px-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+          <i class="fa-solid fa-retweet mr-1 text-emerald-500"></i>Boosted
+        </div>`;
+      html += boosted.map(renderBoostCard).join('');
+    }
     if (u.is_remote) {
       const remote = data.remote_posts || [];
       html += `<div class="flex items-center justify-between px-1 pt-1">
@@ -882,7 +902,7 @@ async function openProfile(username) {
       html += remote.length
         ? remote.map(r => renderRemotePost(r, u)).join('')
         : `<div class="text-center py-8 text-neutral-400 text-sm">No public posts available from this server.</div>`;
-    } else if (!data.posts.length) {
+    } else if (!data.posts.length && !boosted.length) {
       html += `<div class="text-center py-8 text-neutral-400 text-sm">No posts yet.</div>`;
     }
     container.innerHTML = html;
@@ -890,6 +910,14 @@ async function openProfile(username) {
   } catch (e) {
     showToast(e.message);
   }
+}
+
+function renderBoostCard(p) {
+  return `
+    <div class="flex items-center gap-2 px-2 -mb-2 text-[11px] text-neutral-500">
+      <i class="fa-solid fa-retweet text-emerald-500"></i>
+      <span>Boosted ${timeAgo(p.boosted_at)} ago</span>
+    </div>` + renderPostCard(p);
 }
 
 function renderRemotePost(r, u) {
@@ -950,6 +978,16 @@ async function loadExplore(query = '') {
           <button onclick="loadExplore(document.getElementById('userSearchInput').value)" class="px-4 py-1.5 rounded-xl bg-brand-500 text-white text-xs font-semibold">Search</button>
         </div>
         <p class="text-[11px] text-slate-400 px-2">Paste a full <span class="font-mono">user@server</span> handle to pull anyone in from the Fediverse.</p>
+      </div>`;
+
+    html += `
+      <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+        <div class="text-xs font-semibold px-2"><i class="fa-solid fa-earth-americas mr-1.5 text-brand-500"></i>Federation</div>
+        <div class="flex gap-2">
+          <input id="fediHandleInput" type="text" placeholder="user@mastodon.social" class="flex-1 bg-transparent outline-none text-sm px-2" onkeydown="if(event.key==='Enter'){event.preventDefault();resolveFediHandle();}" />
+          <button onclick="resolveFediHandle()" class="px-4 py-1.5 rounded-xl bg-brand-500 text-white text-xs font-semibold">Find</button>
+        </div>
+        <p class="text-[11px] text-slate-400 px-2">Paste a full handle or actor URL. Keyword search across servers uses the <span class="font-mono">FEDERATION_SEARCH_DOMAINS</span> list in your <span class="font-mono">.env</span>.</p>
       </div>`;
 
     if (!users.length && !remote.length) {
@@ -1248,11 +1286,8 @@ function openSettings() {
   document.getElementById('settingsDeletePassword').value = '';
   document.getElementById('settingsThemeLabel').textContent =
     document.documentElement.classList.contains('dark') ? 'Dark' : 'Light';
-  const adminTab = document.getElementById('settingsAdminTabBtn');
-  if (adminTab) adminTab.classList.toggle('hidden', !currentUser.is_admin);
   settingsTab('account');
   refreshCacheUsage();
-  if (currentUser.is_admin) loadAppearanceInputs();
   parseTwemoji(modal);
 }
 
@@ -1261,7 +1296,7 @@ function closeSettings() {
 }
 
 function settingsTab(tab) {
-  ['account', 'appearance', 'federation', 'data', 'admin'].forEach(name => {
+  ['account', 'appearance', 'data'].forEach(name => {
     const section = document.getElementById(`settings${name.charAt(0).toUpperCase()}${name.slice(1)}`);
     if (section) section.classList.toggle('hidden', name !== tab);
   });
@@ -1296,13 +1331,12 @@ async function submitPasswordChange(e) {
 }
 
 async function resolveFediHandle() {
-  const input = document.getElementById('settingsFediHandle');
+  const input = document.getElementById('fediHandleInput');
   const handle = input.value.trim();
   if (!handle) return showToast('Enter user@server.tld');
   showToast('Looking up…');
   try {
     const user = await apiFetch(`/api/users/resolve?handle=${encodeURIComponent(handle)}`);
-    closeSettings();
     await openProfile(user.username);
   } catch (e) {
     showToast(e.message);
@@ -1594,7 +1628,34 @@ async function loadAdminPanel() {
           </div>
           ${defedHtml}
         </div>
+        <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 space-y-3">
+          <h2 class="font-bold text-sm"><i class="fa-solid fa-palette mr-1.5 text-brand-500"></i>Site Colours</h2>
+          <p class="text-xs text-neutral-500">Colours apply to every visitor of this instance.</p>
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+              <span>Brand</span><input id="colorBrand500" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+            </label>
+            <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+              <span>Brand hover</span><input id="colorBrand600" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+            </label>
+            <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+              <span>Brand deep</span><input id="colorBrand700" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+            </label>
+            <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+              <span>Light bg</span><input id="colorBgLight" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+            </label>
+            <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
+              <span>Dark bg</span><input id="colorBgDark" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
+            </label>
+          </div>
+          <div class="flex gap-2">
+            <button onclick="saveAppearance()" class="flex-1 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">Save Colours</button>
+            <button onclick="resetAppearance()" class="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs">Reset</button>
+          </div>
+        </div>
       </div>`;
+    loadAppearanceInputs();
+    parseTwemoji(container);
   } catch (e) {
     container.innerHTML = `<div class="p-6 text-center text-rose-500">${escapeHtml(e.message)}</div>`;
   }

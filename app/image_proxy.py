@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 from fastapi import APIRouter, Response, HTTPException
 from app.config import IMAGE_CACHE_DIR, IMAGE_CACHE_MAX_AGE_DAYS
+from app.netguard import BlockedURL, safe_get
 
 router = APIRouter(prefix="/proxy", tags=["proxy"])
 
@@ -16,6 +17,15 @@ MIME_MAP = {
     ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
     ".ico": "image/x-icon", ".avif": "image/avif",
 }
+
+_SAFE_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"}
+
+
+def _safe_type(content_type: str) -> str:
+    """SVG (and anything unrecognised) is scriptable in-origin, so serve it as bytes."""
+    if content_type.startswith("image/") and "svg" not in content_type:
+        return content_type
+    return "application/octet-stream"
 
 
 def _cache_path(url: str) -> Path:
@@ -47,17 +57,22 @@ async def proxy_image(url: str):
             ct = MIME_MAP.get(ext, "application/octet-stream")
             return Response(
                 content=cached.read_bytes(),
-                media_type=ct,
-                headers={"Cache-Control": f"public, max-age={IMAGE_CACHE_MAX_AGE_DAYS * 86400}"},
+                media_type=_safe_type(ct),
+                headers={
+                    "Cache-Control": f"public, max-age={IMAGE_CACHE_MAX_AGE_DAYS * 86400}",
+                    **_SAFE_HEADERS,
+                },
             )
         else:
             cached.unlink(missing_ok=True)
 
     # Download
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
-            resp = await client.get(url)
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await safe_get(client, url)
             resp.raise_for_status()
+    except BlockedURL:
+        raise HTTPException(400, "URL is not allowed")
     except Exception:
         raise HTTPException(502, "Failed to fetch remote image")
 
@@ -68,8 +83,11 @@ async def proxy_image(url: str):
     cached.write_bytes(resp.content)
     return Response(
         content=resp.content,
-        media_type=ct,
-        headers={"Cache-Control": f"public, max-age={IMAGE_CACHE_MAX_AGE_DAYS * 86400}"},
+        media_type=_safe_type(ct),
+        headers={
+            "Cache-Control": f"public, max-age={IMAGE_CACHE_MAX_AGE_DAYS * 86400}",
+            **_SAFE_HEADERS,
+        },
     )
 
 

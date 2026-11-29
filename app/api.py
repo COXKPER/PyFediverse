@@ -211,6 +211,24 @@ async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -
     }
 
 
+async def can_view_post(p: Post, viewer: User | None, db: AsyncSession) -> bool:
+    """Visibility rules: public/unlisted for everyone, followers for followers, direct for the author."""
+    visibility = p.visibility or "public"
+    if visibility in ("public", "unlisted"):
+        return True
+    if not viewer:
+        return False
+    if p.author_id == viewer.id:
+        return True
+    if visibility == "followers":
+        return (
+            await db.execute(
+                select(Follow).where(Follow.follower_id == viewer.id, Follow.following_id == p.author_id)
+            )
+        ).scalar_one_or_none() is not None
+    return False
+
+
 # --- Instance Info ---
 @router.get("/instance")
 async def instance_info(db: AsyncSession = Depends(get_db)):
@@ -298,6 +316,10 @@ async def update_me(req: ProfileUpdateReq, current_user: User = Depends(get_curr
     return serialize_user(current_user)
 
 
+# SVG is deliberately absent: it is served from this origin and can carry script.
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+
 def _save_upload(file: UploadFile, data: bytes, max_mb: int = 10) -> str:
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "Only image uploads are supported")
@@ -305,7 +327,7 @@ def _save_upload(file: UploadFile, data: bytes, max_mb: int = 10) -> str:
         raise HTTPException(400, f"Image too large (max {max_mb} MB)")
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     ext = Path(file.filename or "img.png").suffix.lower() or ".png"
-    if ext not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}:
+    if ext not in IMAGE_EXTS:
         ext = ".png"
     fname = f"{uuid.uuid4().hex}{ext}"
     Path(UPLOAD_DIR, fname).write_bytes(data)
@@ -445,7 +467,7 @@ async def upload_media(
 
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     ext = Path(file.filename or "img.png").suffix.lower() or ".png"
-    if ext not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}:
+    if ext not in IMAGE_EXTS:
         ext = ".png"
     fname = f"{uuid.uuid4().hex}{ext}"
     Path(UPLOAD_DIR, fname).write_bytes(data)
@@ -502,7 +524,7 @@ async def home_timeline(
     stmt = (
         select(Post)
         .options(selectinload(Post.author))
-        .where(Post.author_id.in_(ids))
+        .where(Post.author_id.in_(ids), Post.visibility != "direct")
         .order_by(desc(Post.created_at))
     )
     if category and category in CATEGORIES:
@@ -572,13 +594,20 @@ async def get_post(
     post = (await db.execute(select(Post).options(selectinload(Post.author)).where(Post.id == post_id))).scalar_one_or_none()
     if not post:
         raise HTTPException(404, "Post not found")
+    if not await can_view_post(post, current_user, db):
+        # 404 rather than 403: don't confirm that a hidden post exists.
+        raise HTTPException(404, "Post not found")
     replies = (
         await db.execute(
             select(Post).options(selectinload(Post.author)).where(Post.in_reply_to_id == post_id).order_by(Post.created_at)
         )
     ).scalars().all()
     data = await serialize_post(post, current_user, db)
-    data["replies"] = [await serialize_post(r, current_user, db) for r in replies]
+    data["replies"] = [
+        await serialize_post(r, current_user, db)
+        for r in replies
+        if await can_view_post(r, current_user, db)
+    ]
     return data
 
 
@@ -607,6 +636,8 @@ async def toggle_like(
     post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
     if not post:
         raise HTTPException(404, "Post not found")
+    if not await can_view_post(post, current_user, db):
+        raise HTTPException(404, "Post not found")
     existing = (
         await db.execute(select(Like).where(Like.post_id == post_id, Like.user_id == current_user.id))
     ).scalar_one_or_none()
@@ -631,6 +662,8 @@ async def toggle_boost(
 ):
     post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
     if not post:
+        raise HTTPException(404, "Post not found")
+    if not await can_view_post(post, current_user, db):
         raise HTTPException(404, "Post not found")
     existing = (
         await db.execute(select(Boost).where(Boost.post_id == post_id, Boost.user_id == current_user.id))
@@ -759,14 +792,40 @@ async def get_user_profile(
             "remote_posts": remote_posts,
         }
 
+    if current_user and current_user.id == user.id:
+        allowed_visibility = ("public", "unlisted", "followers", "direct")
+    elif is_following:
+        allowed_visibility = ("public", "unlisted", "followers")
+    else:
+        allowed_visibility = ("public", "unlisted")
     posts = (
         await db.execute(
-            select(Post).options(selectinload(Post.author)).where(Post.author_id == user.id).order_by(desc(Post.created_at)).limit(30)
+            select(Post)
+            .options(selectinload(Post.author))
+            .where(Post.author_id == user.id, Post.visibility.in_(allowed_visibility))
+            .order_by(desc(Post.created_at))
+            .limit(30)
         )
     ).scalars().all()
+    boost_rows = (
+        await db.execute(
+            select(Post, Boost.created_at)
+            .join(Boost, Boost.post_id == Post.id)
+            .options(selectinload(Post.author))
+            .where(Boost.user_id == user.id, Post.visibility == "public")
+            .order_by(desc(Boost.created_at))
+            .limit(30)
+        )
+    ).all()
+    boosted = []
+    for boosted_post, boosted_at in boost_rows:
+        item = await serialize_post(boosted_post, current_user, db)
+        item["boosted_at"] = boosted_at.isoformat() if boosted_at else ""
+        boosted.append(item)
     return {
         "user": serialize_user(user, fc, fgc, is_following),
         "posts": [await serialize_post(p, current_user, db) for p in posts],
+        "boosted": boosted,
     }
 
 

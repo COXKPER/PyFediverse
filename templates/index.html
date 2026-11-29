@@ -163,63 +163,6 @@
 
     <!-- Main Column -->
     <main class="lg:col-span-6 space-y-4">
-      <!-- Composer -->
-      <div id="composerCard" class="auth-only hidden bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm">
-        <div id="replyBanner" class="hidden mb-2 px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-500 text-xs flex items-center justify-between">
-          <span id="replyBannerText">Replying to post...</span>
-          <button onclick="clearReply()" class="font-bold hover:underline"><i class="fa-solid fa-xmark"></i></button>
-        </div>
-
-        <input id="cwInput" type="text" placeholder="Content warning (optional)" class="hidden w-full mb-2 px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-sm border border-transparent focus:border-brand-500 outline-none" />
-
-        <textarea id="postContent" rows="3" placeholder="What's happening in the Fediverse? ✨" class="w-full bg-transparent resize-none outline-none text-base placeholder-neutral-400"></textarea>
-
-        <!-- Uploaded image previews -->
-        <div id="mediaPreview" class="flex flex-wrap gap-2 mt-2"></div>
-
-        <div class="mt-3 pt-3 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-1.5">
-            <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Attach image">
-              <i class="fa-regular fa-image"></i>
-              <input id="mediaFile" type="file" accept="image/*" class="hidden" onchange="handleMediaUpload(this)" />
-            </label>
-            <button type="button" onclick="toggleEmojiPicker()" class="p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Insert emoji">
-              <i class="fa-regular fa-face-smile"></i>
-            </button>
-            <button type="button" onclick="toggleCW()" class="px-2.5 py-1.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-neutral-500" title="Content Warning">
-              <i class="fa-solid fa-triangle-exclamation mr-1"></i>CW
-            </button>
-            <select id="postCategory" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
-              <option value="general">General</option>
-              <option value="gaming">Gaming</option>
-              <option value="tech">Tech</option>
-              <option value="music">Music</option>
-              <option value="art">Art</option>
-              <option value="news">News</option>
-              <option value="sports">Sports</option>
-              <option value="food">Food</option>
-              <option value="science">Science</option>
-              <option value="nsfw">NSFW</option>
-            </select>
-            <select id="postVisibility" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
-              <option value="public">Public</option>
-              <option value="unlisted">Unlisted</option>
-              <option value="followers">Followers</option>
-            </select>
-          </div>
-          <div class="flex items-center gap-3">
-            <span id="charCount" class="text-xs text-neutral-400">0 / 5000</span>
-            <button onclick="submitPost()" class="px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm shadow-sm transition">
-              <i class="fa-solid fa-paper-plane mr-1.5"></i>Post
-            </button>
-          </div>
-        </div>
-
-        <!-- Quick Twemoji Picker -->
-        <div id="emojiPicker" class="hidden mt-3 p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 flex flex-wrap gap-1.5 text-xl">
-        </div>
-      </div>
-
       <!-- View Header -->
       <div id="viewHeader" class="flex items-center justify-between px-1">
         <h1 id="viewTitle" class="text-lg font-bold"><i class="fa-solid fa-earth-americas mr-2 text-brand-500"></i>Public Timeline</h1>
@@ -384,9 +327,7 @@
       <div class="flex gap-1 mb-4 p-1 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-xs font-semibold">
         <button onclick="settingsTab('account')" data-settings-tab="account" class="settings-tab flex-1 py-1.5 rounded-lg">Account</button>
         <button onclick="settingsTab('appearance')" data-settings-tab="appearance" class="settings-tab flex-1 py-1.5 rounded-lg">Appearance</button>
-        <button onclick="settingsTab('federation')" data-settings-tab="federation" class="settings-tab flex-1 py-1.5 rounded-lg">Federation</button>
         <button onclick="settingsTab('data')" data-settings-tab="data" class="settings-tab flex-1 py-1.5 rounded-lg">Data</button>
-        <button id="settingsAdminTabBtn" onclick="settingsTab('admin')" data-settings-tab="admin" class="settings-tab hidden flex-1 py-1.5 rounded-lg">Site</button>
       </div>
 
       <!-- Account -->
@@ -419,47 +360,6 @@
         </button>
         <div class="px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500">
           Emoji are rendered as Twemoji across the whole app. Content warnings and media stay opt-in per post.
-        </div>
-      </section>
-
-      <!-- Site colours (admin only) -->
-      <section id="settingsAdmin" class="hidden space-y-3">
-        <p class="text-xs text-neutral-500">Colours apply to every visitor of this instance.</p>
-        <div class="grid grid-cols-2 gap-2 text-xs">
-          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
-            <span>Brand</span><input id="colorBrand500" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
-          </label>
-          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
-            <span>Brand hover</span><input id="colorBrand600" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
-          </label>
-          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
-            <span>Brand deep</span><input id="colorBrand700" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
-          </label>
-          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
-            <span>Light bg</span><input id="colorBgLight" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
-          </label>
-          <label class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800">
-            <span>Dark bg</span><input id="colorBgDark" type="color" class="w-8 h-8 rounded cursor-pointer bg-transparent border-0" />
-          </label>
-        </div>
-        <div class="flex gap-2">
-          <button onclick="saveAppearance()" class="flex-1 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">Save Colours</button>
-          <button onclick="resetAppearance()" class="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs">Reset</button>
-        </div>
-      </section>
-
-      <!-- Federation -->
-      <section id="settingsFederation" class="hidden space-y-3">
-        <div>
-          <label class="block text-xs font-medium mb-1">Find people on other servers</label>
-          <div class="flex gap-2">
-            <input id="settingsFediHandle" type="text" placeholder="user@mastodon.social" class="flex-1 px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none text-sm" onkeydown="if(event.key==='Enter'){event.preventDefault();resolveFediHandle();}" />
-            <button onclick="resolveFediHandle()" class="px-3 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">Find</button>
-          </div>
-          <p class="text-xs text-neutral-500 mt-1">Paste a full handle or actor URL. The account is fetched over ActivityPub and cached locally.</p>
-        </div>
-        <div class="px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500">
-          Keyword search across servers uses the <code class="font-mono">FEDERATION_SEARCH_DOMAINS</code> list in your <code class="font-mono">.env</code>.
         </div>
       </section>
 
@@ -552,6 +452,75 @@
       </div>
       <p id="codeModalAuthor" class="text-xs text-neutral-500 mb-3"></p>
       <pre id="codeModalContent" class="p-4 rounded-xl bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 text-xs font-mono overflow-x-auto max-h-96 whitespace-pre"></pre>
+    </div>
+  </div>
+
+  <!-- Compose FAB -->
+  <button id="composeFab" onclick="openComposer()" class="auth-only hidden fixed bottom-20 right-5 z-40 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-600 text-white shadow-lg flex items-center justify-center text-xl transition" title="New post" aria-label="New post">
+    <i class="fa-solid fa-plus"></i>
+  </button>
+
+  <!-- Compose Modal (opened by the + button) -->
+  <div id="composeModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div id="composerCard" class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-lg w-full p-4 shadow-xl fade-in">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="font-bold text-sm"><i class="fa-solid fa-feather-pointed mr-1.5 text-brand-500"></i>New Post</h2>
+        <button onclick="closeComposer()" class="text-neutral-400 hover:text-neutral-200 text-xl" aria-label="Close composer"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <div id="replyBanner" class="hidden mb-2 px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-500 text-xs flex items-center justify-between">
+        <span id="replyBannerText">Replying to post...</span>
+        <button onclick="clearReply()" class="font-bold hover:underline"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <input id="cwInput" type="text" placeholder="Content warning (optional)" class="hidden w-full mb-2 px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-sm border border-transparent focus:border-brand-500 outline-none" />
+
+      <textarea id="postContent" rows="4" placeholder="What's happening in the Fediverse? ✨" class="w-full bg-transparent resize-none outline-none text-base placeholder-neutral-400"></textarea>
+
+      <!-- Uploaded image previews -->
+      <div id="mediaPreview" class="flex flex-wrap gap-2 mt-2"></div>
+
+      <div class="mt-3 pt-3 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5">
+          <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Attach image">
+            <i class="fa-regular fa-image"></i>
+            <input id="mediaFile" type="file" accept="image/*" class="hidden" onchange="handleMediaUpload(this)" />
+          </label>
+          <button type="button" onclick="toggleEmojiPicker()" class="p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Insert emoji">
+            <i class="fa-regular fa-face-smile"></i>
+          </button>
+          <button type="button" onclick="toggleCW()" class="px-2.5 py-1.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-neutral-500" title="Content Warning">
+            <i class="fa-solid fa-triangle-exclamation mr-1"></i>CW
+          </button>
+          <select id="postCategory" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
+            <option value="general">General</option>
+            <option value="gaming">Gaming</option>
+            <option value="tech">Tech</option>
+            <option value="music">Music</option>
+            <option value="art">Art</option>
+            <option value="news">News</option>
+            <option value="sports">Sports</option>
+            <option value="food">Food</option>
+            <option value="science">Science</option>
+            <option value="nsfw">NSFW</option>
+          </select>
+          <select id="postVisibility" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2.5 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
+            <option value="public">Public</option>
+            <option value="unlisted">Unlisted</option>
+            <option value="followers">Followers</option>
+          </select>
+        </div>
+        <div class="flex items-center gap-3">
+          <span id="charCount" class="text-xs text-neutral-400">0 / 5000</span>
+          <button onclick="submitPost()" class="px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm shadow-sm transition">
+            <i class="fa-solid fa-paper-plane mr-1.5"></i>Post
+          </button>
+        </div>
+      </div>
+
+      <!-- Quick Twemoji Picker -->
+      <div id="emojiPicker" class="hidden mt-3 p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 flex flex-wrap gap-1.5 text-xl">
+      </div>
     </div>
   </div>
 

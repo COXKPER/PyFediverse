@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION
 from app.database import get_db
 from app.models import BlockedDomain, Boost, Follow, Like, Notification, Post, User
+from app.netguard import ensure_public_url, safe_get
 
 router = APIRouter(tags=["activitypub"])
 
@@ -74,6 +75,7 @@ async def deliver_activity(user: User, target_inbox: str, activity: dict):
     key_id = f"{FEDIWEB}/users/{user.username}#main-key"
     headers = sign_headers(user.private_key, key_id, "POST", target_inbox, body)
     try:
+        await ensure_public_url(target_inbox)
         async with httpx.AsyncClient(timeout=10) as client:
             await client.post(target_inbox, content=body, headers=headers)
     except Exception:
@@ -299,7 +301,7 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
         if actor_uri:
             try:
                 async with httpx.AsyncClient(timeout=10) as client:
-                    r = await client.get(actor_uri, headers={"Accept": AP_CONTENT_TYPE})
+                    r = await safe_get(client, actor_uri, headers={"Accept": AP_CONTENT_TYPE})
                     if r.status_code == 200:
                         remote_actor = r.json()
                         inbox = remote_actor.get("inbox")

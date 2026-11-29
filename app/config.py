@@ -10,6 +10,13 @@ SITE_DESCRIPTION = os.getenv(
 )
 FEDIWEB = os.getenv("FEDIWEB", "http://localhost:8000").rstrip("/")
 JWT_PRIVATE_TOKEN = os.getenv("JWT_PRIVATE_TOKEN", "change-me")
+if JWT_PRIVATE_TOKEN.startswith("change-me") or len(JWT_PRIVATE_TOKEN) < 32:
+    raise RuntimeError(
+        "JWT_PRIVATE_TOKEN must be a random secret of at least 32 characters; "
+        "the shipped placeholder signs tokens anyone can forge. Generate one with:\n"
+        '  python -c "import secrets; print(secrets.token_urlsafe(48))"\n'
+        "and put it in .env (restart the server; existing sessions are logged out)."
+    )
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./pyfediverse.db")
 
 # Derived
