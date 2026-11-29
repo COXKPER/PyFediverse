@@ -164,6 +164,82 @@ def sign_request(private_key_pem: str, key_id: str, method: str, target_url: str
     return headers
 
 
+def _parse_signature_header(header: str) -> dict[str, str]:
+    """Parse `keyId="...",algorithm="...",headers="...",signature="..."`."""
+    out: dict[str, str] = {}
+    for part in header.split(","):
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        out[key.strip().lower()] = value.strip().strip('"')
+    return out
+
+
+async def verify_inbox_signature(request: Request, activity: dict) -> bool:
+    """Verify the HTTP Signature on an inbound POST (shared inbox security).
+
+    Signed requests are verified against the public key published by the
+    signing actor; malformed/forged signatures are rejected. Unsigned POSTs
+    are accepted for compatibility with peers that do not sign deliveries.
+    """
+    sig_header = request.headers.get("signature")
+    if not sig_header:
+        return True
+    fields = _parse_signature_header(sig_header)
+    key_id = fields.get("keyid", "")
+    sig_b64 = fields.get("signature", "")
+    signed_headers = fields.get("headers", "date").lower().split()
+    if not key_id or not sig_b64 or "(request-target)" not in signed_headers:
+        return False
+    # keyId names an actor (and optional #fragment); resolve its public key.
+    actor_uri = key_id.split("#", 1)[0]
+    actor = activity.get("actor", "")
+    if isinstance(actor, dict):
+        actor = actor.get("id", "")
+    if not actor_uri or (actor and urlparse(actor_uri).netloc != urlparse(actor).netloc):
+        return False
+    try:
+        await ensure_public_url(actor_uri)
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await safe_get(client, actor_uri, headers={"Accept": AP_CONTENT_TYPE})
+        if r.status_code != 200:
+            return False
+        doc = r.json()
+        public_key = doc.get("publicKey") or {}
+        key_owner = public_key.get("owner", "").rstrip("#")
+        if key_owner.rstrip("/") != actor_uri.rstrip("/"):
+            return False
+        pem = public_key.get("publicKeyPem", "")
+        if not pem or public_key.get("id", "") != key_id:
+            return False
+        pub = serialization.load_pem_public_key(pem.encode())
+        # Rebuild the exact signing string from the request as seen.
+        lines: list[str] = []
+        for name in signed_headers:
+            if name == "(request-target)":
+                value = f"{request.method.lower()} {request.url.path}"
+                if request.url.query:
+                    value += f"?{request.url.query}"
+            else:
+                value = request.headers.get(name, "")
+                if not value:
+                    return False
+            lines.append(f"{name}: {value}")
+        signing_str = "\n".join(lines).encode()
+        signature = base64.b64decode(sig_b64)
+        # Guard against stale replays: require a reasonably fresh Date header.
+        date_hdr = request.headers.get("date", "")
+        if date_hdr:
+            from email.utils import parsedate_to_datetime
+            delta = abs((datetime.datetime.now(datetime.timezone.utc) - parsedate_to_datetime(date_hdr)).total_seconds())
+            if delta > 300:
+                return False
+        pub.verify(signature, signing_str, padding.PKCS1v15(), hashes.SHA256())
+        return True
+    except Exception:
+        return False
+
+
 async def deliver_activity(user: User, target_inbox: str, activity: dict) -> bool:
     """Sign and deliver an activity to an inbox. Returns True iff the remote
     responded 2xx (the delivery itself succeeded; it does not imply acceptance
@@ -659,6 +735,10 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
         activity = await request.json()
     except Exception:
         raise HTTPException(400, "Invalid JSON")
+    if not isinstance(activity, dict):
+        raise HTTPException(400, "Invalid activity")
+    if not await verify_inbox_signature(request, activity):
+        raise HTTPException(401, "Invalid HTTP signature")
 
     act_type = activity.get("type", "")
     actor_uri = activity.get("actor", "")
