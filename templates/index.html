@@ -101,6 +101,15 @@
           </div>
         </div>
 
+        <!-- Global Search: @handle, https://remote/post, #tag, keyword -->
+        <div class="relative mb-3">
+          <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-xs text-neutral-400"></i>
+          <input id="globalSearchInput" type="text" placeholder="Search @user, #tag, or URL…"
+            class="w-full pl-8 pr-8 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-900 outline-none focus:ring-2 focus:ring-brand-500 text-sm"
+            onkeydown="if(event.key==='Enter')globalSearch(this.value)" aria-label="Global search" />
+          <button onclick="globalSearch(document.getElementById('globalSearchInput').value)" class="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-brand-500 font-semibold" title="Search">Go</button>
+        </div>
+
         <nav class="space-y-1">
           <button onclick="navTo('public'); toggleMobileMenu(false)" data-nav="public" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
             <i class="fa-solid fa-earth-americas w-5 text-center"></i> <span>Local &amp; Public</span>
@@ -120,6 +129,9 @@
           </button>
           <button onclick="openProfile(currentUser?.username); toggleMobileMenu(false)" class="nav-btn auth-only hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
             <i class="fa-solid fa-user w-5 text-center"></i> <span>My Profile</span>
+          </button>
+          <button onclick="navTo('bookmarks'); toggleMobileMenu(false)" data-nav="bookmarks" class="nav-btn auth-only hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
+            <i class="fa-regular fa-bookmark w-5 text-center"></i> <span>Bookmarks</span>
           </button>
           <button id="adminNavBtn" onclick="navTo('admin'); toggleMobileMenu(false)" data-nav="admin" class="nav-btn hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium text-amber-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
             <i class="fa-solid fa-shield-halved w-5 text-center"></i> <span>Admin Panel</span>
@@ -171,9 +183,16 @@
         </button>
       </div>
 
-      <!-- Feed Tabs: reply scope on top, then categories + algorithm tabs -->
+      <!-- Stories bar (24h ephemeral statuses) -->
+      <div id="storiesBar" class="hidden overflow-x-auto pb-2 -mx-1 px-1"></div>
+
+      <!-- Feed Tabs: scope (Local/Federated), reply scope, then categories + algorithm tabs -->
       <div id="feedTabs" class="hidden space-y-2">
         <div class="flex items-center justify-between gap-2 text-xs">
+          <div class="flex gap-1 p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-900">
+            <button onclick="setFeedScope('local')" data-feed-scope="local" class="feed-scope-btn px-2.5 py-1 rounded-md">Local</button>
+            <button onclick="setFeedScope('federated')" data-feed-scope="federated" class="feed-scope-btn px-2.5 py-1 rounded-md">Federated</button>
+          </div>
           <div class="flex gap-1 p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-900">
             <button onclick="setReplyFilter('exclude')" data-reply-filter="exclude" class="reply-filter-btn px-2.5 py-1 rounded-md">Original Posts</button>
             <button onclick="setReplyFilter('include')" data-reply-filter="include" class="reply-filter-btn px-2.5 py-1 rounded-md">All</button>
@@ -181,7 +200,17 @@
           </div>
           <span class="text-neutral-400 hidden sm:inline" id="feedHint"></span>
         </div>
-        <div id="categoryTabs" class="flex gap-1.5 overflow-x-auto pb-1 -mx-1 px-1"></div>
+        <!-- Horizontal scrollable category bar with right-edge fade + scroll buttons -->
+        <div class="cat-bar-wrap relative">
+          <button onclick="scrollCategories(-1)" class="cat-scroll-btn absolute left-0 top-1/2 -translate-y-1/2 z-10 w-6 h-6 rounded-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-sm flex items-center justify-center text-xs text-neutral-500 hover:text-brand-500" aria-label="Scroll categories left">
+            <i class="fa-solid fa-chevron-left"></i>
+          </button>
+          <div id="categoryTabs" class="flex gap-1.5 overflow-x-auto pb-1 pt-1 px-8 -mx-1"></div>
+          <button onclick="scrollCategories(1)" class="cat-scroll-btn absolute right-0 top-1/2 -translate-y-1/2 z-10 w-6 h-6 rounded-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-sm flex items-center justify-center text-xs text-neutral-500 hover:text-brand-500" aria-label="Scroll categories right">
+            <i class="fa-solid fa-chevron-right"></i>
+          </button>
+          <div class="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-r from-transparent to-neutral-100 dark:to-neutral-900 rounded-r-2xl"></div>
+        </div>
       </div>
 
       <!-- Main Feed / View Container -->
@@ -229,6 +258,24 @@
           <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Post &amp; user moderation reports</li>
           <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>WebFinger &amp; NodeInfo 2.0</li>
         </ul>
+      </div>
+
+      <!-- Trending Hashtags -->
+      <div id="trendingCard" class="hidden bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm space-y-2">
+        <h2 class="font-bold text-sm flex items-center gap-2"><i class="fa-solid fa-fire text-brand-500"></i>Trending Hashtags</h2>
+        <div id="trendingTags" class="space-y-1">
+          <div class="text-xs text-neutral-400">Loading…</div>
+        </div>
+      </div>
+
+      <!-- Instance Footer -->
+      <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-neutral-500">
+          <button onclick="navTo('explore')" class="hover:text-brand-500 transition"><i class="fa-solid fa-circle-info mr-1"></i>About</button>
+          <button onclick="navTo('explore')" class="hover:text-brand-500 transition"><i class="fa-solid fa-scale-balanced mr-1"></i>Server Rules</button>
+          <a href="/api/instance" target="_blank" rel="noopener" class="hover:text-brand-500 transition"><i class="fa-solid fa-code mr-1"></i>API Docs</a>
+          <span class="text-[11px] text-neutral-400 w-full pt-1 border-t border-neutral-200 dark:border-neutral-800">{{ sitename }} · {{ domain }} · 1.0.0</span>
+        </div>
       </div>
     </aside>
 
@@ -358,7 +405,10 @@
           <span><i class="fa-solid fa-circle-half-stroke mr-2 text-brand-500"></i>Theme</span>
           <span id="settingsThemeLabel" class="text-xs text-neutral-500">Dark</span>
         </button>
-        <div class="px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500">
+        <button onclick="toggleWebPushSetting()" class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm">
+          <span><i class="fa-solid fa-bell mr-2 text-brand-500"></i>Push notifications</span>
+          <span id="pushToggleLabel" class="text-xs text-neutral-500">Off</span>
+        </button><div class="px-3 py-2.5 rounded-xl border border-neutral-200 dark:border-neutral-800 text-xs text-neutral-500">
           Emoji are rendered as Twemoji across the whole app. Content warnings and media stay opt-in per post.
         </div>
       </section>
@@ -521,6 +571,55 @@
       <!-- Quick Twemoji Picker -->
       <div id="emojiPicker" class="hidden mt-3 p-2.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 flex flex-wrap gap-1.5 text-xl">
       </div>
+    </div>
+  </div>
+
+  <!-- Lightbox (full-screen media) -->
+  <div id="lightbox" class="hidden fixed inset-0 z-[60] bg-black/90 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this)closeLightbox()">
+    <button onclick="closeLightbox()" class="fixed top-4 right-4 text-white/70 hover:text-white text-2xl" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+    <img id="lightboxImg" src="" class="max-h-[90vh] max-w-full rounded-xl object-contain" alt="Enlarged media" />
+  </div>
+
+  <!-- Story Viewer Modal -->
+  <div id="storyViewer" class="hidden fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center">
+    <div class="w-full max-w-sm sm:max-w-md bg-neutral-950 rounded-2xl overflow-hidden shadow-2xl aspect-[9/16] max-h-[80vh] relative flex flex-col">
+      <!-- progress + close -->
+      <div class="absolute top-0 inset-x-0 z-10 p-3 space-y-2">
+        <div class="flex gap-1">
+          <div id="storyProgress" class="h-1 flex-1 bg-white/30 rounded-full overflow-hidden"><div class="h-full bg-white rounded-full" style="width:0%"></div></div>
+        </div>
+        <div class="flex items-center gap-2">
+          <img id="storyViewerAvatar" src="/static/default-avatar.svg" class="w-8 h-8 rounded-full border border-white/40 object-cover" />
+          <span id="storyViewerName" class="text-sm font-semibold text-white"></span>
+          <button onclick="closeStoryViewer()" class="ml-auto text-white/70 hover:text-white text-xl" aria-label="Close story"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+      </div>
+      <!-- media / content -->
+      <div class="flex-1 flex items-center justify-center px-4 pb-16">
+        <img id="storyViewerMedia" class="hidden max-h-full max-w-full rounded-xl object-contain" />
+        <p id="storyViewerText" class="text-white text-lg font-medium text-center px-4"></p>
+      </div>
+      <!-- reply input -->
+      <div class="absolute bottom-3 inset-x-3 z-10 flex gap-2">
+        <input id="storyReplyInput" type="text" placeholder="Reply to this story…" class="flex-1 px-3 py-2 rounded-full bg-white/15 text-white placeholder-white/60 outline-none text-sm" onkeydown="if(event.key==='Enter')sendStoryReply()" />
+        <button onclick="sendStoryReply()" class="w-9 h-9 rounded-full bg-brand-500 hover:bg-brand-600 text-white flex items-center justify-center"><i class="fa-solid fa-paper-plane"></i></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Push Notification Banner -->
+  <div id="pushBanner" class="hidden fixed bottom-24 inset-x-4 z-40 sm:left-auto sm:right-5 sm:inset-x-auto sm:max-w-sm bg-[#ffffff] dark:bg-[#1c1c1c] border border-neutral-200 dark:border-neutral-700 rounded-2xl p-4 shadow-2xl space-y-2">
+    <div class="flex items-start justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <i class="fa-solid fa-bell text-brand-500 text-lg"></i>
+        <span class="font-semibold text-sm">Enable notifications?</span>
+      </div>
+      <button onclick="dismissPushBanner()" class="text-neutral-400 hover:text-neutral-200" aria-label="Dismiss"><i class="fa-solid fa-xmark"></i></button>
+    </div>
+    <p class="text-xs text-neutral-500">Get notified of replies, boosts, likes and follows, even when this tab is closed.</p>
+    <div class="flex gap-2">
+      <button onclick="enableWebPush()" class="flex-1 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">Enable</button>
+      <button onclick="dismissPushBanner()" class="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-600 text-xs">Not now</button>
     </div>
   </div>
 

@@ -26,6 +26,34 @@ function escapeHtml(str) {
   return div.innerHTML;
 }
 
+// --- Avatar helpers: clean initial badge fallback when an avatar is missing/failed ---
+const AVATAR_COLORS = ['#6366f1', '#a855f7', '#ef4444', '#f59e0b', '#10b981', '#06b6d4', '#ec4899', '#8b5cf6'];
+function avatarColor(name) {
+  let hash = 0;
+  for (let i = 0; i < (name || '').length; i++) hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
+  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+}
+function avatarInitial(name) {
+  return ((name || '?').trim().charAt(0) || '?').toUpperCase();
+}
+// Deterministic circular badge with the uppercase initial (fallback for missing avatar).
+function avatarBadgeHtml(name, sizeClass = 'w-11 h-11') {
+  const color = avatarColor(name);
+  return `<span class="${sizeClass} rounded-full inline-flex items-center justify-center text-white font-bold select-none shrink-0" style="background:${color}">${escapeHtml(avatarInitial(name))}</span>`;
+}
+// Global onerror target: swaps a broken <img> for its initial badge.
+window.avatarOnError = function (img, name, sizeClass) {
+  const badge = avatarBadgeHtml(name, sizeClass);
+  if (img && img.parentNode) img.outerHTML = badge;
+};
+// img tag that swaps to the initial badge on error / empty URL.
+function avatarImgHtml(name, src, sizeClass = 'w-11 h-11', extra = '') {
+  if (!src) return avatarBadgeHtml(name, sizeClass);
+  return `<img src="${escapeHtml(src)}" alt="${escapeHtml(name)}" loading="lazy" ` +
+    `onerror="avatarOnError(this,'${escapeHtml(name)}','${sizeClass}')" ` +
+    `class="${sizeClass} rounded-full object-cover ${extra} " />`;
+}
+
 function parseTwemoji(el) {
   if (window.twemoji) {
     twemoji.parse(el, { folder: 'svg', ext: '.svg' });
@@ -170,6 +198,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   updateAuthUI();
   await loadSiteAlgorithms();
   await navTo('public');
+  registerServiceWorkerPush();
   parseTwemoji(document.body);
 });
 
@@ -197,6 +226,250 @@ async function loadInstanceStats() {
     if (Array.isArray(info.categories) && info.categories.length) siteCategories = info.categories;
     if (info.appearance) applyAppearance(info.appearance);
   } catch {}
+  loadTrending();
+}
+
+// --- Federated 24h Stories ---
+let storyQueue = [];
+let storyIndex = 0;
+let storyTimer = null;
+const STORY_TTL = 6000; // ms per story in the viewer
+
+async function loadStoriesBar() {
+  const bar = document.getElementById('storiesBar');
+  if (!bar) return;
+  if (!currentUser) { bar.classList.add('hidden'); return; }
+  try {
+    const stories = await apiFetch('/api/stories', { noCache: true });
+    if (bar) {
+      if (!stories.length) { bar.classList.add('hidden'); return; }
+      bar.classList.remove('hidden');
+      bar.innerHTML = stories.map((s, i) => `
+        <button onclick="openStoryViewer(${i})" class="story-item shrink-0 w-16 flex flex-col items-center gap-1 group px-1">
+          <span class="relative">
+            <span class="w-14 h-14 rounded-full bg-gradient-to-tr from-brand-500 to-fuchsia-500 p-[3px] block group-hover:opacity-90">
+              ${avatarImgHtml(s.author.display_name || s.author.username, s.author.avatar_url, 'w-full h-full', 'border-2 border-[#ffffff] dark:border-[#000000]')}
+            </span>
+            <span class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-brand-500 border-2 border-[#ffffff] dark:border-[#000000]" title="Unseen"></span>
+          </span>
+          <span class="text-[11px] text-neutral-500 truncate w-full text-center">${escapeHtml(s.author.display_name || s.author.username)}</span>
+        </button>`).join('');
+    }
+    storyQueue = stories;
+  } catch (e) {
+    bar.classList.add('hidden');
+  }
+}
+
+function openStoryViewer(index) {
+  if (!currentUser) return openAuthModal('login');
+  if (!storyQueue.length) return;
+  storyIndex = index;
+  document.getElementById('storyViewer').classList.remove('hidden');
+  renderStory(storyIndex);
+  startStoryTimer();
+}
+
+function renderStory(i) {
+  const s = storyQueue[i];
+  if (!s) return closeStoryViewer();
+  document.getElementById('storyViewerName').textContent = s.author.display_name || s.author.username;
+  const av = document.getElementById('storyViewerAvatar');
+  if (s.author.avatar_url) { av.src = s.author.avatar_url; av.classList.remove('hidden'); }
+  else { av.classList.add('hidden'); }
+  const media = document.getElementById('storyViewerMedia');
+  const text = document.getElementById('storyViewerText');
+  if (s.media_url) {
+    media.src = s.media_url;
+    media.classList.remove('hidden');
+    text.classList.add('hidden');
+    text.textContent = '';
+  } else {
+    media.classList.add('hidden');
+    text.classList.remove('hidden');
+    text.textContent = s.content;
+  }
+  document.getElementById('storyProgress').querySelector('div').style.width = '0%';
+  document.getElementById('storyReplyInput').value = '';
+}
+
+function startStoryTimer() {
+  clearInterval(storyTimer);
+  const start = Date.now();
+  const bar = document.getElementById('storyProgress').querySelector('div');
+  storyTimer = setInterval(() => {
+    const pct = Math.min(100, ((Date.now() - start) / STORY_TTL) * 100);
+    bar.style.width = pct + '%';
+    if (pct >= 100) {
+      if (storyIndex + 1 < storyQueue.length) { storyIndex++; renderStory(storyIndex); startStoryTimer(); }
+      else closeStoryViewer();
+    }
+  }, 100);
+}
+
+function closeStoryViewer() {
+  clearInterval(storyTimer);
+  document.getElementById('storyViewer').classList.add('hidden');
+}
+
+async function sendStoryReply() {
+  const input = document.getElementById('storyReplyInput');
+  const content = input.value.trim();
+  const s = storyQueue[storyIndex];
+  if (!content || !s) return;
+  try {
+    const res = await apiFetch(`/api/stories/${s.id}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    });
+    input.value = '';
+    showToast(res.mode === 'dm' ? 'Story reply sent as DM ✉️' : 'Story reply posted 📨');
+  } catch (e) { showToast(e.message); }
+}
+
+// --- Global Search ---
+async function globalSearch(raw) {
+  const q = (raw || '').trim();
+  if (!q) return;
+  const input = document.getElementById('globalSearchInput');
+  if (input) input.value = q;
+  // hashtag → filter the public feed by category/tag
+  if (/^#/.test(q)) {
+    const tag = q.slice(1).toLowerCase();
+    navTo('public');
+    setTimeout(() => setFeedCategory(siteCategories.includes(tag) ? tag : ''), 50);
+    showToast(`Filtering by #${tag}`);
+    return;
+  }
+  // remote post URL → try to fetch and open it
+  if (/^https?:\/\//.test(q)) {
+    const m = q.match(/\/posts\/(\d+)/);
+    if (m) return openThread(Number(m[1]));
+    showToast('Only post URLs from this instance can be opened');
+    return;
+  }
+  // handle → resolve
+  if (q.startsWith('@') || q.includes('@')) {
+    return importRemote(q);
+  }
+  // keyword → local + remote people search
+  return loadExplore(q);
+}
+
+// --- Trending Hashtags ---
+async function loadTrending() {
+  const card = document.getElementById('trendingCard');
+  if (!card) return;
+  try {
+    const resp = await fetch('/api/timelines/public?limit=50&scope=local', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    if (!resp.ok) return;
+    const posts = await resp.json();
+    const counts = {};
+    (posts || []).forEach(p => {
+      (p.category || '').split(/[ #,]+/).concat((p.content || '').match(/#([\w]+)/g) || []).forEach(t => {
+        const tag = (t || '').replace(/^#/, '').trim().toLowerCase();
+        if (tag && tag.length < 32) counts[tag] = (counts[tag] || 0) + 1;
+      });
+    });
+    const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 8);
+    if (!top.length) { card.classList.add('hidden'); return; }
+    card.classList.remove('hidden');
+    document.getElementById('trendingTags').innerHTML = top.map(([tag, n]) => `
+      <button onclick="globalSearch('#${escapeHtml(tag)}')" class="w-full flex items-center justify-between text-xs hover:text-brand-500 transition">
+        <span class="text-brand-500"><i class="fa-solid fa-hashtag mr-1"></i>${escapeHtml(tag)}</span>
+        <span class="text-neutral-400">${n}</span>
+      </button>`).join('');
+  } catch { card.classList.add('hidden'); }
+}
+
+// --- Web Push Notifications ---
+function registerServiceWorkerPush() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !currentUser) return;
+  navigator.serviceWorker.ready.then(async reg => {
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) syncPushSubscriptionToServer(sub);
+    updatePushToggle();
+    if (Notification.permission === 'default' && !localStorage.getItem('fedi_push_dismissed')) {
+      document.getElementById('pushBanner').classList.remove('hidden');
+    }
+  }).catch(() => {});
+}
+
+function dismissPushBanner() {
+  localStorage.setItem('fedi_push_dismissed', '1');
+  document.getElementById('pushBanner').classList.add('hidden');
+}
+
+async function syncPushSubscriptionToServer(sub) {
+  try {
+    const keys = sub.toJSON();
+    await apiFetch('/api/v1/push/subscription', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: sub.endpoint, p256dh: keys.keys?.p256dh || '', auth: keys.keys?.auth || '' }),
+    });
+  } catch {}
+}
+
+async function enableWebPush() {
+  if (!currentUser) return openAuthModal('login');
+  try {
+    const pub = await apiFetch('/api/v1/push/public_key');
+    if (!pub.public_key) {
+      showToast('Push disabled by admin (VAPID not configured)');
+      dismissPushBanner();
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') return;
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pub.public_key });
+    }
+    await syncPushSubscriptionToServer(sub);
+    dismissPushBanner();
+    updatePushToggle();
+    showToast('Notifications enabled 🔔');
+  } catch (e) { showToast(e.message); }
+}
+
+async function updatePushToggle() {
+  const label = document.getElementById('pushToggleLabel');
+  if (!label) { return; }
+  let enabled = false;
+  try {
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      enabled = !!sub && Notification.permission === 'granted';
+    }
+  } catch {}
+  label.textContent = enabled ? 'On' : 'Off';
+}
+
+async function toggleWebPushSetting() {
+  if (!currentUser) return openAuthModal('login');
+  try {
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        // Turn off
+        await apiFetch('/api/v1/push/subscription', { method: 'DELETE' });
+        await sub.unsubscribe();
+        updatePushToggle();
+        showToast('Notifications disabled 🔕');
+        return;
+      }
+    }
+    // Turn on
+    if (Notification.permission !== 'granted' && Notification.permission !== 'denied') {
+      document.getElementById('pushBanner').classList.remove('hidden');
+      closeSettings();
+      return;
+    }
+    await enableWebPush();
+  } catch (e) { showToast(e.message); }
 }
 
 // The API returns public algorithms plus the signed-in user's private algorithms.
@@ -298,11 +571,19 @@ function updateAuthUI() {
     guestBox.classList.add('hidden');
     userBox.classList.remove('hidden');
     document.getElementById('sideAvatar').src = currentUser.avatar_url;
+    document.getElementById('sideAvatar').onerror = () => {
+      const box = document.getElementById('sideAvatar');
+      box.outerHTML = avatarBadgeHtml(currentUser.display_name || currentUser.username, 'w-10 h-10');
+    };
     document.getElementById('sideDisplayName').textContent = currentUser.display_name;
     document.getElementById('sideAcct').textContent = `@${currentUser.acct}`;
     if (profileAvatar) {
       profileAvatar.src = currentUser.avatar_url;
       profileAvatar.alt = `@${currentUser.acct} menu`;
+      profileAvatar.onerror = () => {
+        const box = document.getElementById('mobileProfileAvatar');
+        box.outerHTML = avatarBadgeHtml(currentUser.display_name || currentUser.username, 'w-7 h-7');
+      };
     }
     parseTwemoji(userBox);
     refreshNotificationsBadge();
@@ -338,6 +619,7 @@ async function navTo(view) {
       view,
       category: '',
       algoId: null,
+      scope: 'local',
       replies: view === 'public' ? storedReplyFilter() : 'include',
       offset: 0,
       loading: false,
@@ -345,6 +627,8 @@ async function navTo(view) {
     };
     renderCategoryTabs();
     renderReplyFilter();
+    renderFeedScope();
+    loadStoriesBar();
   }
 
   if (view === 'public') {
@@ -366,6 +650,9 @@ async function navTo(view) {
   } else if (view === 'admin') {
     titleEl.innerHTML = '<i class="fa-solid fa-shield-halved mr-2 text-amber-500"></i>Admin Panel';
     await loadAdminPanel();
+  } else if (view === 'bookmarks') {
+    titleEl.innerHTML = '<i class="fa-regular fa-bookmark mr-2 text-brand-500"></i>Bookmarks';
+    await loadBookmarks();
   }
   parseTwemoji(document.getElementById('viewHeader'));
 }
@@ -433,6 +720,30 @@ function renderReplyFilter() {
   }
 }
 
+// Local vs Federated timeline scope
+function renderFeedScope() {
+  document.querySelectorAll('.feed-scope-btn').forEach(btn => {
+    const active = btn.dataset.feedScope === feedState.scope;
+    btn.classList.toggle('bg-[#ffffff]', active);
+    btn.classList.toggle('dark:bg-neutral-800', active);
+    btn.classList.toggle('shadow-sm', active);
+    btn.classList.toggle('text-neutral-500', !active);
+  });
+}
+function setFeedScope(scope) {
+  if (feedState.scope === scope) return;
+  feedState.scope = scope;
+  renderFeedScope();
+  loadFeed(true);
+}
+
+// Scroll the horizontally clipped category bar.
+function scrollCategories(dir) {
+  const el = document.getElementById('categoryTabs');
+  if (!el) return;
+  el.scrollBy({ left: dir * 160, behavior: 'smooth' });
+}
+
 function setFeedCategory(cat) {
   if (feedState.category === cat && !feedState.algoId) return;
   feedState.category = cat;
@@ -475,6 +786,7 @@ function feedEndpoint() {
     replies: feedState.replies,
   });
   if (feedState.category) params.set('category', feedState.category);
+  if (feedState.scope) params.set('scope', feedState.scope);
   return `${base}?${params.toString()}`;
 }
 
@@ -590,29 +902,112 @@ async function loadTimeline(endpoint) {
   }
 }
 
+function mediaGridHtml(mediaList) {
+  const items = mediaList || [];
+  if (!items.length) return '';
+  return `<div class="mt-3 grid gap-2 ${items.length === 1 ? 'grid-cols-1' : items.length === 2 ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-3'}">
+    ${items.map(m => {
+      const url = escapeHtml(m.url);
+      const alt = escapeHtml(m.alt_text || '');
+      if (m.media_type === 'video') {
+        return `<video src="${url}" controls preload="metadata" class="rounded-xl w-full max-h-80 object-contain border border-slate-200 dark:border-slate-800"></video>`;
+      }
+      return `<img src="${url}" alt="${alt}" loading="lazy" class="rounded-xl w-full h-40 sm:h-48 object-cover border border-slate-200 dark:border-slate-800 hover:opacity-90 transition cursor-zoom-in" onclick="openLightbox('${url}')" />`;
+    }).join('')}
+  </div>`;
+}
+
+// Lightweight link preview: extract the first bare http(s) URL in content.
+function linkPreviewHtml(content) {
+  const m = (content || '').match(/https?:\/\/[^\s<>"']+/);
+  if (!m) return '';
+  const url = m[0].replace(/[),.]+$/, '');
+  const host = (() => { try { return new URL(url).hostname; } catch { return url; } })();
+  return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="mt-2 flex items-center gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition text-xs text-neutral-500">
+    <i class="fa-solid fa-arrow-up-right-from-square text-brand-500"></i>
+    <span class="truncate">${escapeHtml(host)}</span>
+  </a>`;
+}
+
+function openLightbox(url) {
+  const lb = document.getElementById('lightbox');
+  if (!lb) return;
+  document.getElementById('lightboxImg').src = url;
+  lb.classList.remove('hidden');
+}
+function closeLightbox() { document.getElementById('lightbox')?.classList.add('hidden'); }
+
+// The ... context menu per post
+let contextMenuPost = null;
+function togglePostMenu(postId) {
+  const menu = document.getElementById(`postMenu-${postId}`);
+  if (!menu) return;
+  const open = menu.classList.contains('hidden');
+  document.querySelectorAll('.post-menu').forEach(m => m.classList.add('hidden'));
+  if (open) {
+    contextMenuPost = postId;
+    menu.classList.remove('hidden');
+  } else contextMenuPost = null;
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('.post-menu-trigger')) {
+    contextMenuPost = null;
+    document.querySelectorAll('.post-menu').forEach(m => m.classList.add('hidden'));
+  }
+});
+function postMenuHtml(p) {
+  const isOwner = currentUser && currentUser.id === p.author.id;
+  return `<div class="relative">
+    <button onclick="togglePostMenu(${p.id})" class="post-menu-trigger w-8 h-8 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-900 text-neutral-500" aria-label="More actions"><i class="fa-solid fa-ellipsis"></i></button>
+    <div id="postMenu-${p.id}" class="post-menu hidden absolute right-0 top-9 z-20 w-44 bg-[#ffffff] dark:bg-[#1c1c1c] rounded-xl border border-neutral-200 dark:border-neutral-700 shadow-xl text-sm py-1">
+      <button onclick="copyPostLink(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-link w-4 text-brand-500"></i>Copy Link</button>
+      ${p.ap_id ? `<a href="${escapeHtml(p.ap_id)}" target="_blank" rel="noopener" class="w-full block text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-arrow-up-right-from-square w-4 text-neutral-400"></i>View Original</a>` : ''}
+      ${!isOwner ? `<button onclick="toggleMute('${escapeHtml(p.author.username)}',${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-user-slash w-4 text-amber-500"></i>Mute @${escapeHtml(p.author.username)}</button>` : ''}
+      ${isOwner ? `<button onclick="deletePost(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 text-rose-500"><i class="fa-regular fa-trash-can w-4"></i>Delete</button>` : ''}
+    </div>
+  </div>`;
+}
+function copyPostLink(postId) {
+  togglePostMenu(postId);
+  const url = `${window.location.origin}/posts/${postId}`;
+  copyText(url).then(ok => showToast(ok ? 'Link copied 🔗' : url));
+}
+async function toggleMute(username, postId) {
+  togglePostMenu(postId);
+  if (!currentUser) return openAuthModal('login');
+  try {
+    const res = await apiFetch(`/api/users/${encodeURIComponent(username)}/mute`, { method: 'POST' });
+    showToast(res.muted ? `Muted @${username} 🚫` : `Unmuted @${username}`);
+    if (res.muted) { const el = document.getElementById(`post-${postId}`); if (el) el.remove(); }
+  } catch (e) { showToast(e.message); }
+}
+
 function renderPostCard(p) {
   const isOwner = currentUser && currentUser.id === p.author.id;
   const cwHtml = p.content_warning
-    ? `<div class="mb-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs font-medium">⚠️ CW: ${escapeHtml(p.content_warning)}</div>`
+    ? `<div class="mb-2">
+        <button onclick="this.parentElement.querySelector('.cw-body').classList.toggle('hidden')" class="w-full px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs font-medium flex items-center justify-between gap-2">
+          <span>⚠️ CW: ${escapeHtml(p.content_warning)}</span>
+          <span><i class="fa-solid fa-chevron-down"></i></span>
+        </button>
+        <div class="cw-body hidden mt-2">${escapeHtml(p.content)}</div>
+      </div>`
     : '';
+  const bodySafe = cwHtml ? '' : escapeHtml(p.content);
   const catHtml = p.category && p.category !== 'general'
     ? `<button onclick="setFeedCategory('${escapeHtml(p.category)}')" class="mt-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-500 text-[10px] font-semibold uppercase tracking-wide hover:bg-brand-500/20 transition"><i class="fa-solid ${categoryIcon(p.category)}"></i>${escapeHtml(p.category)}</button>`
     : '';
   const replyHint = p.in_reply_to_id
     ? `<span class="text-[10px] text-neutral-400"><i class="fa-solid fa-reply mr-1"></i>reply</span>`
     : '';
-  const mediaHtml = p.media && p.media.length
-    ? `<div class="mt-3 grid ${p.media.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} gap-2">
-        ${p.media.map(m => m.media_type === 'video'
-          ? `<video src="${escapeHtml(m.url)}" controls preload="metadata" class="rounded-xl max-h-80 w-full border border-slate-200 dark:border-slate-800"></video>`
-          : `<img src="${escapeHtml(m.url)}" alt="${escapeHtml(m.alt_text)}" class="rounded-xl max-h-80 w-full object-cover border border-slate-200 dark:border-slate-800" loading="lazy" />`).join('')}
-       </div>`
-    : '';
+  const mediaHtml = mediaGridHtml(p.media);
+  const linkHtml = linkPreviewHtml(p.content);
+  const bodyHtml = cwHtml ? '' : escapeHtml(p.content);
 
   return `
     <article id="post-${p.id}" class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm fade-in">
       <div class="flex items-start gap-3">
-        <img src="${escapeHtml(p.author.avatar_url)}" onclick="openProfile('${escapeHtml(p.author.username)}')" class="w-11 h-11 rounded-full object-cover cursor-pointer border border-neutral-200 dark:border-neutral-800" alt="avatar" loading="lazy" />
+        <div onclick="openProfile('${escapeHtml(p.author.username)}')" class="cursor-pointer">${avatarImgHtml(p.author.display_name || p.author.username, p.author.avatar_url, 'w-11 h-11', 'border border-neutral-200 dark:border-neutral-800')}</div>
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0 cursor-pointer" onclick="openProfile('${escapeHtml(p.author.username)}')">
@@ -620,11 +1015,15 @@ function renderPostCard(p) {
               <span class="text-xs text-neutral-500 truncate">@${escapeHtml(p.author.acct)}</span>
               ${replyHint}
             </div>
-            <span class="text-xs text-neutral-400 shrink-0">${timeAgo(p.created_at)}</span>
+            <div class="flex items-center gap-1 shrink-0">
+              <span class="text-xs text-neutral-400">${timeAgo(p.created_at)}</span>
+              ${postMenuHtml(p)}
+            </div>
           </div>
 
           ${cwHtml}
-          <div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(p.content)}</div>
+          ${bodyHtml ? `<div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words">${bodyHtml}</div>` : ''}
+          ${linkHtml}
           ${catHtml}
           ${mediaHtml}
 
@@ -639,19 +1038,29 @@ function renderPostCard(p) {
               <button onclick="toggleLike(${p.id})" id="like-btn-${p.id}" class="flex items-center gap-1.5 hover:text-rose-500 transition ${p.liked ? 'text-rose-500 font-bold' : ''}" title="Like">
                 <i class="${p.liked ? 'fa-solid' : 'fa-regular'} fa-heart"></i><span id="like-cnt-${p.id}">${p.likes_count}</span>
               </button>
-              <button onclick="openShareModal(${p.id})" class="flex items-center gap-1.5 hover:text-brand-500 transition" title="Share">
-                <i class="fa-solid fa-share-nodes"></i><span>Share</span>
+              <button onclick="toggleBookmark(${p.id})" id="bookmark-btn-${p.id}" class="flex items-center gap-1.5 hover:text-amber-500 transition ${p.bookmarked ? 'text-amber-500' : ''}" title="Bookmark">
+                <i id="bookmark-ico-${p.id}" class="${p.bookmarked ? 'fa-solid' : 'fa-regular'} fa-bookmark"></i>
               </button>
-              <button onclick="openThread(${p.id})" class="hover:text-brand-500 transition">Thread</button>
+              <button onclick="openThread(${p.id})" class="hover:text-brand-500 transition" title="Thread"><i class="fa-regular fa-comments"></i></button>
             </div>
-            <div class="flex items-center gap-3">
+            <div class="flex items-center gap-2">
+              <button onclick="openShareModal(${p.id})" class="text-neutral-400 hover:text-brand-500 transition" title="Share"><i class="fa-solid fa-share-nodes"></i></button>
               ${!isOwner ? `<button onclick="openReportModal({ postId: ${p.id}, userId: ${p.author.id}, label: 'Reporting post by @${escapeHtml(p.author.username)}' })" class="text-neutral-400 hover:text-rose-500 transition" title="Report post"><i class="fa-regular fa-flag"></i></button>` : ''}
-              ${isOwner ? `<button onclick="deletePost(${p.id})" class="text-neutral-400 hover:text-rose-500 transition" title="Delete post"><i class="fa-regular fa-trash-can"></i></button>` : ''}
             </div>
           </div>
         </div>
       </div>
     </article>`;
+}
+
+async function toggleBookmark(postId) {
+  if (!currentUser) return openAuthModal('login');
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/bookmark`, { method: 'POST' });
+    const btn = document.getElementById(`bookmark-btn-${postId}`);
+    btn.classList.toggle('text-amber-500', res.bookmarked);
+    document.getElementById(`bookmark-ico-${postId}`).className = `${res.bookmarked ? 'fa-solid' : 'fa-regular'} fa-bookmark`;
+  } catch (e) { showToast(e.message); }
 }
 
 // --- Post Actions ---
@@ -866,7 +1275,7 @@ async function openProfile(username) {
         <div class="p-5">
           <div class="flex items-start justify-between gap-4">
             <div class="flex items-center gap-4 -mt-10">
-              <img src="${escapeHtml(u.avatar_url)}" class="w-20 h-20 rounded-full object-cover border-4 border-[#ffffff] dark:border-[#000000] bg-neutral-200 dark:bg-neutral-800" />
+              ${avatarImgHtml(u.display_name || u.username, u.avatar_url, 'w-20 h-20', 'border-4 border-[#ffffff] dark:border-[#000000]')}
               <div class="pt-6">
                 <h2 class="font-bold text-lg">${escapeHtml(u.display_name)}</h2>
                 <div class="text-xs text-neutral-500">@${escapeHtml(u.acct)}</div>
@@ -924,7 +1333,7 @@ function renderRemotePost(r, u) {
   return `
     <article class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm fade-in">
       <div class="flex items-start gap-3">
-        <img src="${escapeHtml(u.avatar_url)}" class="w-11 h-11 rounded-full object-cover border border-neutral-200 dark:border-neutral-800" alt="avatar" loading="lazy" />
+        ${avatarImgHtml(u.display_name || u.username, u.avatar_url, 'w-11 h-11', 'border border-neutral-200 dark:border-neutral-800')}
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
@@ -1094,6 +1503,22 @@ async function loadNotifications() {
   }
 }
 
+async function loadBookmarks() {
+  const container = document.getElementById('mainContent');
+  try {
+    const posts = await apiFetch('/api/bookmarks');
+    if (!posts.length) {
+      container.innerHTML = `<div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center text-slate-400">No bookmarks yet 🔖</div>`;
+      parseTwemoji(container);
+      return;
+    }
+    container.innerHTML = posts.map(renderPostCard).join('');
+    parseTwemoji(container);
+  } catch (e) {
+    container.innerHTML = `<div class="p-6 text-center text-rose-500">${escapeHtml(e.message)}</div>`;
+  }
+}
+
 // --- Auth & Edit Profile Modals ---
 function openAuthModal(mode = 'login') {
   authMode = mode;
@@ -1151,6 +1576,7 @@ async function submitAuth(e) {
     updateAuthUI();
     await loadInstanceStats();
     await refreshCurrentView();
+    registerServiceWorkerPush();
     showToast(`Welcome, @${currentUser.username}! 🎉`);
   } catch (err) {
     errEl.textContent = err.message;
@@ -1288,6 +1714,7 @@ function openSettings() {
     document.documentElement.classList.contains('dark') ? 'Dark' : 'Light';
   settingsTab('account');
   refreshCacheUsage();
+  updatePushToggle();
   parseTwemoji(modal);
 }
 

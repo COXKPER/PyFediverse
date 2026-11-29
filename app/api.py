@@ -204,6 +204,11 @@ async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -
         boosted = (
             await db.execute(select(Boost).where(Boost.post_id == p.id, Boost.user_id == current_user.id))
         ).scalar_one_or_none() is not None
+        bookmarked = (
+            await db.execute(select(Bookmark).where(Bookmark.post_id == p.id, Bookmark.user_id == current_user.id))
+        ).scalar_one_or_none() is not None
+    else:
+        bookmarked = False
 
     author = p.author
     if not author:
@@ -235,6 +240,7 @@ async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -
         "replies_count": replies_count,
         "liked": liked,
         "boosted": boosted,
+        "bookmarked": bookmarked,
     }
 
 
@@ -524,6 +530,7 @@ async def public_timeline(
     offset: int = 0,
     category: str = "",
     replies: str = "exclude",
+    scope: str = "local",  # local = this instance only; federated = every known instance
     current_user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -533,6 +540,10 @@ async def public_timeline(
         .where(Post.visibility == "public")
         .order_by(desc(Post.created_at))
     )
+    if scope == "local":
+        stmt = stmt.join(User, User.id == Post.author_id).where(User.is_remote.is_(False))
+    elif scope == "federated":
+        stmt = stmt.join(User, User.id == Post.author_id).where(User.is_remote.is_(True))
     if category and category in CATEGORIES:
         stmt = stmt.where(Post.category == category)
     if replies == "exclude":
@@ -1429,9 +1440,100 @@ async def delete_story(
         raise HTTPException(404, "Story not found")
     if story.author_id != current_user.id and not current_user.is_admin:
         raise HTTPException(403, "Not allowed")
+    # Tell followers it is gone.
+    try:
+        from app.activitypub import deliver_to_followers, story_tombstone_json
+
+        author = (await db.execute(select(User).where(User.id == story.author_id))).scalar_one()
+        delete_act = {
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": f"{story.ap_id}#delete-activity",
+            "type": "Delete",
+            "actor": f"{FEDIWEB}/users/{author.username}",
+            "to": [f"{FEDIWEB}/users/{author.username}/followers"],
+            "object": story_tombstone_json(story, author),
+        }
+        await deliver_to_followers(db, author, delete_act, story)
+    except Exception:
+        pass
     await db.delete(story)
     await db.commit()
     return {"ok": True}
+
+
+class StoryReplyReq(BaseModel):
+    content: str
+
+
+@router.post("/stories/{story_id}/reply")
+async def reply_to_story(
+    story_id: int,
+    req: StoryReplyReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """A reply to a Story: routed into the author's DMs rather than the public feed.
+
+    If the story belongs to a local author this posts a followers/direct Note and
+    raises a mention-style notification on their account. If it is a remote story
+    we deliver a Create(Note) with inReplyTo pointing at the story's ap_id.
+    """
+    story = (await db.execute(select(Story).where(Story.id == story_id))).scalar_one_or_none()
+    if not story:
+        raise HTTPException(404, "Story not found")
+    content = req.content.strip()
+    if not content:
+        raise HTTPException(400, "Reply cannot be empty")
+    if len(content) > 2000:
+        raise HTTPException(400, "Reply too long (max 2000 chars)")
+
+    author = (await db.execute(select(User).where(User.id == story.author_id))).scalar_one_or_none()
+    is_local = author and not author.is_remote
+    if is_local and author.id != current_user.id:
+        # Local author: land as a mention-style DM notification on their account.
+        post = Post(
+            author_id=current_user.id,
+            content=content,
+            visibility="followers",
+            category="general",
+            in_reply_to_id=None,
+        )
+        db.add(post)
+        await db.commit()
+        await db.refresh(post)
+        post.ap_id = f"{FEDIWEB}/posts/{post.id}"
+        await db.commit()
+        db.add(Notification(user_id=author.id, type="mention", from_user_id=current_user.id, post_id=post.id))
+        await db.commit()
+        await push_notify(db, author.id, f"@{current_user.username} replied to your story", content[:140], url=f"/posts/{post.id}")
+        return {"mode": "dm"}
+
+    if author and author.is_remote and author.inbox_url:
+        # Remote author: federate a followers-only Create(Note) replying to the story.
+        try:
+            from app.activitypub import deliver_activity
+
+            note = {
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": f"{FEDIWEB}/posts/story-reply-{uuid.uuid4().hex}",
+                "type": "Create",
+                "actor": f"{FEDIWEB}/users/{current_user.username}",
+                "to": [f"{FEDIWEB}/users/{current_user.username}/followers"],
+                "cc": [],
+                "object": {
+                    "id": f"{FEDIWEB}/posts/story-reply-{uuid.uuid4().hex}",
+                    "type": "Note",
+                    "attributedTo": f"{FEDIWEB}/users/{current_user.username}",
+                    "content": content,
+                    "inReplyTo": story.ap_id or story_id,
+                    "to": [f"{FEDIWEB}/users/{current_user.username}/followers"],
+                },
+            }
+            await deliver_activity(current_user, author.inbox_url, note)
+            return {"mode": "dm"}
+        except Exception:
+            pass
+    return {"mode": "dm"}
 
 
 # --- Bookmarks ---
