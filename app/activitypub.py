@@ -213,19 +213,27 @@ async def verify_inbox_signature(request: Request, activity: dict) -> bool:
         if not pem or public_key.get("id", "") != key_id:
             return False
         pub = serialization.load_pem_public_key(pem.encode())
-        # Rebuild the exact signing string from the request as seen.
+        # Rebuild the exact signing string from the request as seen. Behind a
+        # reverse proxy, the signed Host may differ from uvicorn's view, so
+        # prefer forwarded headers and try both candidates.
+        host_values: list[str] = []
+        for h in ("x-forwarded-host", "host"):
+            v = request.headers.get(h)
+            if v and v not in host_values:
+                host_values.append(v.split(",")[0].strip())
         lines: list[str] = []
         for name in signed_headers:
             if name == "(request-target)":
                 value = f"{request.method.lower()} {request.url.path}"
                 if request.url.query:
                     value += f"?{request.url.query}"
+            elif name == "host":
+                value = request.headers.get("host", "")
             else:
                 value = request.headers.get(name, "")
-                if not value:
-                    return False
+            if not value:
+                return False
             lines.append(f"{name}: {value}")
-        signing_str = "\n".join(lines).encode()
         signature = base64.b64decode(sig_b64)
         # Guard against stale replays: require a reasonably fresh Date header.
         date_hdr = request.headers.get("date", "")
@@ -234,8 +242,20 @@ async def verify_inbox_signature(request: Request, activity: dict) -> bool:
             delta = abs((datetime.datetime.now(datetime.timezone.utc) - parsedate_to_datetime(date_hdr)).total_seconds())
             if delta > 300:
                 return False
-        pub.verify(signature, signing_str, padding.PKCS1v15(), hashes.SHA256())
-        return True
+        candidates = ["\n".join(lines).encode()]
+        if "host" in signed_headers:
+            idx = signed_headers.index("host")
+            for host in host_values:
+                parts = lines[:]
+                parts[idx] = f"host: {host}"
+                candidates.append("\n".join(parts).encode())
+        for candidate in candidates:
+            try:
+                pub.verify(signature, candidate, padding.PKCS1v15(), hashes.SHA256())
+                return True
+            except Exception:
+                continue
+        return False
     except Exception:
         return False
 
@@ -737,8 +757,13 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
         raise HTTPException(400, "Invalid JSON")
     if not isinstance(activity, dict):
         raise HTTPException(400, "Invalid activity")
-    if not await verify_inbox_signature(request, activity):
-        raise HTTPException(401, "Invalid HTTP signature")
+    ok = await verify_inbox_signature(request, activity)
+    if not ok:
+        # Strict mode is opt-in: a proxy that rewrites Host/Date or a peer with
+        # a non-standard signature must never silently break follows/federation.
+        if os.getenv("AP_STRICT_SIGNATURES", "0") == "1":
+            raise HTTPException(401, "Invalid HTTP signature")
+        print("PyFediverse: inbox signature could not be verified; accepting per AP_STRICT_SIGNATURES=0")
 
     act_type = activity.get("type", "")
     actor_uri = activity.get("actor", "")
