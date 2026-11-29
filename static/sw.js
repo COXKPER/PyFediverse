@@ -7,7 +7,7 @@ const FEED_CACHE = `${CACHE_VERSION}-feed`;
 
 const PRECACHE = [
 '/',
-'/static/js/app.js?v=20261129b',
+'/static/js/app.js?v=20261129c',
 '/static/default-avatar.svg',
 ];
 

@@ -100,8 +100,11 @@ function showToast(msg, type = 'info') {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.remove('hidden');
-  t.classList.toggle('bg-neutral-900 dark:bg-neutral-800 text-neutral-100', type !== 'error');
-  t.classList.toggle('bg-neutral-900 text-neutral-100 border border-red-500/40', type === 'error');
+  // classList only accepts single tokens, so toggle each class individually.
+  t.classList.add('bg-neutral-900', 'dark:bg-neutral-800', 'text-neutral-100');
+  const isError = type === 'error';
+  t.classList.toggle('border', isError);
+  t.classList.toggle('border-red-500/40', isError);
   parseTwemoji(t);
   clearTimeout(t._hideTimer);
   t._hideTimer = setTimeout(() => t.classList.add('hidden'), 2800);
