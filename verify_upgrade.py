@@ -103,7 +103,8 @@ def main() -> int:
         assert 'lg:hidden' in html, "bottom nav hidden on desktop"
         assert 'id="aboutModal"' in html and "openAboutModal" in js
         assert "pb-28 lg:pb-6" in html, "bottom padding for nav/FAB clearance"
-        assert "bottom-24 lg:bottom-20" in html, "FAB above nav on mobile"
+        assert "bottom-24 right-5" in html and "lg:hidden" in html, "FAB mobile-only, above nav"
+        assert "composeDesktopBtn" in html, "desktop sidebar + New Post button"
         assert "FEDERATION_SEARCH_DOMAINS" not in js, "backend config detail leaked to UI"
         assert "Suggested & Active Accounts" in js, "suggested accounts default view"
         assert "Search by name, keyword, or full" in js, "clean unified search copy"

@@ -136,6 +136,10 @@
           <button onclick="navTo('bookmarks'); toggleMobileMenu(false)" data-nav="bookmarks" class="nav-btn auth-only hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
             <i class="fa-regular fa-bookmark w-5 text-center"></i> <span>Bookmarks</span>
           </button>
+          <!-- Desktop: prominent + New Post in the sidebar (mobile keeps the FAB) -->
+          <button id="composeDesktopBtn" onclick="openComposer(); toggleMobileMenu(false)" class="hidden lg:flex w-full mt-1 items-center justify-center gap-2 px-3 py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-sm shadow-sm transition">
+            <i class="fa-solid fa-plus"></i> New Post
+          </button>
           <button id="adminNavBtn" onclick="navTo('admin'); toggleMobileMenu(false)" data-nav="admin" class="nav-btn hidden w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left font-medium text-amber-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition">
             <i class="fa-solid fa-shield-halved w-5 text-center"></i> <span>Admin Panel</span>
           </button>
@@ -511,7 +515,7 @@
   </div>
 
   <!-- Compose FAB -->
-  <button id="composeFab" onclick="openComposer()" class="auth-only hidden fixed bottom-24 lg:bottom-20 right-5 z-40 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-600 text-white shadow-lg flex items-center justify-center text-xl transition" title="New post" aria-label="New post">
+  <button id="composeFab" onclick="openComposer()" class="auth-only hidden lg:hidden fixed bottom-24 right-5 z-40 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-600 text-white shadow-lg flex items-center justify-center text-xl transition" title="New post" aria-label="New post">
     <i class="fa-solid fa-plus"></i>
   </button>
 
@@ -685,7 +689,7 @@
   <!-- Toast -->
   <div id="toast" class="hidden fixed bottom-24 lg:bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-black text-sm font-medium shadow-lg"></div>
 
-  <script src="/static/js/app.js?v=20260739"></script>
+  <script src="/static/js/app.js?v=20261129"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));

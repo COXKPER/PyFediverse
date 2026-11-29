@@ -69,6 +69,31 @@ function timeAgo(iso) {
   return `${Math.floor(diff / 86400)}d`;
 }
 
+// Full formatted timestamp, e.g. "Nov 29, 2026 · 14:46".
+function fullTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso + (iso.endsWith('Z') ? '' : 'Z'));
+  try {
+    return d.toLocaleString('en-US', {
+      month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).replace(', ', ' · ');
+  } catch {
+    return iso;
+  }
+}
+
+// Explicit visibility badge for a post (used in the Thread detail view).
+function visibilityBadgeHtml(visibility) {
+  const map = {
+    public: { icon: 'fa-earth-americas', label: 'Public', cls: 'text-emerald-500' },
+    unlisted: { icon: 'fa-unlock', label: 'Unlisted', cls: 'text-slate-400' },
+    followers: { icon: 'fa-lock', label: 'Followers-only', cls: 'text-amber-500' },
+    direct: { icon: 'fa-envelope', label: 'Direct', cls: 'text-rose-500' },
+  };
+  const v = map[visibility] || map.public;
+  return `<span class="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide ${v.cls}" title="${v.label}"><i class="fa-solid ${v.icon}"></i>${v.label}</span>`;
+}
+
 function showToast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg;
@@ -574,6 +599,7 @@ async function clearLocalCache() {
 
 function updateAuthUI() {
   const authEls = document.querySelectorAll('.auth-only');
+  const composeDesktopBtn = document.getElementById('composeDesktopBtn');
   const guestBox = document.getElementById('guestBox');
   const userBox = document.getElementById('userBox');
   const adminBtn = document.getElementById('adminNavBtn');
@@ -581,6 +607,7 @@ function updateAuthUI() {
 
   if (currentUser) {
     authEls.forEach(el => el.classList.remove('hidden'));
+    if (composeDesktopBtn) composeDesktopBtn.classList.remove('hidden');
     if (adminBtn) adminBtn.classList.toggle('hidden', !currentUser.is_admin);
     guestBox.classList.add('hidden');
     userBox.classList.remove('hidden');
@@ -1040,32 +1067,32 @@ function renderPostCard(p) {
           </div>
 
           ${cwHtml}
-          ${bodyHtml ? `<div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words">${bodyHtml}</div>` : ''}
+          ${bodyHtml ? `<div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words cursor-pointer" onclick="openThread(${p.id})">${bodyHtml}</div>` : ''}
           ${linkHtml}
           ${catHtml}
           ${mediaHtml}
 
-          <div class="mt-3 pt-2 flex items-center justify-between text-neutral-500 text-xs">
-            <div class="flex items-center gap-4 sm:gap-5">
-              <button onclick="startReply(${p.id}, '${escapeHtml(p.author.username)}')" class="flex items-center gap-1.5 hover:text-brand-500 transition" title="Reply">
+          <!-- Unified action row: Reply, Boost, Favorite, Bookmark, Share -->
+          <div class="mt-3 pt-2 grid grid-cols-5 gap-1 text-neutral-500 text-xs border-t border-neutral-200 dark:border-neutral-800">
+              <button onclick="startReply(${p.id}, '${escapeHtml(p.author.username)}')" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-brand-500/10 hover:text-brand-500 transition" title="Reply">
                 <i class="fa-regular fa-comment"></i><span>${p.replies_count}</span>
               </button>
-              <button onclick="toggleBoost(${p.id})" id="boost-btn-${p.id}" class="flex items-center gap-1.5 hover:text-emerald-500 transition ${p.boosted ? 'text-emerald-500 font-bold' : ''}" title="Boost">
+              <button onclick="toggleBoost(${p.id})" id="boost-btn-${p.id}" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-emerald-500/10 hover:text-emerald-500 transition ${p.boosted ? 'text-emerald-500' : ''}" title="Boost">
                 <i class="fa-solid fa-retweet"></i><span id="boost-cnt-${p.id}">${p.boosts_count}</span>
               </button>
-              <button onclick="toggleLike(${p.id})" id="like-btn-${p.id}" class="flex items-center gap-1.5 hover:text-rose-500 transition ${p.liked ? 'text-rose-500 font-bold' : ''}" title="Like">
+              <button onclick="toggleLike(${p.id})" id="like-btn-${p.id}" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-rose-500/10 hover:text-rose-500 transition ${p.liked ? 'text-rose-500' : ''}" title="Favorite">
                 <i class="${p.liked ? 'fa-solid' : 'fa-regular'} fa-heart"></i><span id="like-cnt-${p.id}">${p.likes_count}</span>
               </button>
-              <button onclick="toggleBookmark(${p.id})" id="bookmark-btn-${p.id}" class="flex items-center gap-1.5 hover:text-amber-500 transition ${p.bookmarked ? 'text-amber-500' : ''}" title="Bookmark">
-                <i id="bookmark-ico-${p.id}" class="${p.bookmarked ? 'fa-solid' : 'fa-regular'} fa-bookmark"></i>
+              <button onclick="toggleBookmark(${p.id})" id="bookmark-btn-${p.id}" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-amber-500/10 hover:text-amber-500 transition ${p.bookmarked ? 'text-amber-500' : ''}" title="Bookmark">
+                <i id="bookmark-ico-${p.id}" class="${p.bookmarked ? 'fa-solid' : 'fa-regular'} fa-bookmark"></i><span>Save</span>
               </button>
-              <button onclick="openThread(${p.id})" class="hover:text-brand-500 transition" title="Thread"><i class="fa-regular fa-comments"></i></button>
-            </div>
-            <div class="flex items-center gap-2">
-              <button onclick="openShareModal(${p.id})" class="text-neutral-400 hover:text-brand-500 transition" title="Share"><i class="fa-solid fa-share-nodes"></i></button>
-              ${!isOwner ? `<button onclick="openReportModal({ postId: ${p.id}, userId: ${p.author.id}, label: 'Reporting post by @${escapeHtml(p.author.username)}' })" class="text-neutral-400 hover:text-rose-500 transition" title="Report post"><i class="fa-regular fa-flag"></i></button>` : ''}
-            </div>
+              <button onclick="openShareModal(${p.id})" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-brand-500/10 hover:text-brand-500 transition" title="Share">
+                <i class="fa-solid fa-share-nodes"></i><span>Share</span>
+              </button>
           </div>
+          ${!isOwner ? `<div class="mt-1 flex justify-end">
+            <button onclick="openReportModal({ postId: ${p.id}, userId: ${p.author.id}, label: 'Reporting post by @${escapeHtml(p.author.username)}' })" class="text-neutral-400 hover:text-rose-500 transition text-[10px]" title="Report post"><i class="fa-regular fa-flag mr-1"></i>Report</button>
+          </div>` : ''}
         </div>
       </div>
     </article>`;
@@ -1178,19 +1205,32 @@ function clearReply() {
   document.getElementById('replyBanner').classList.add('hidden');
 }
 
+let threadPrevView = null; // timeline/profile view to return to from a thread
+// Back from a thread: re-enter the view we came from (navTo only covers the sidebar views).
+function threadBackAction() {
+  if (threadPrevView === 'profile' && currentProfileUser) return openProfile(currentProfileUser);
+  if (threadPrevView) return navTo(threadPrevView);
+  history.back();
+}
 async function openThread(postId) {
+  if (currentView !== 'thread') threadPrevView = currentView; // keep the landing view across refresh
   currentView = 'thread';
-  document.getElementById('viewTitle').textContent = '💬 Thread';
+  // Back button: return to the view we came from.
+  const titleEl = document.getElementById('viewTitle');
+  titleEl.innerHTML = `<button onclick="threadBackAction()" class="inline-flex items-center gap-1.5 mr-2 text-sm font-semibold text-brand-500 hover:underline" title="Back"><i class="fa-solid fa-arrow-left"></i>Back</button><i class="fa-regular fa-comments mr-2 text-brand-500"></i>Thread`;
   document.getElementById('feedTabs').classList.add('hidden');
   const container = document.getElementById('mainContent');
   try {
     const data = await apiFetch(`/api/posts/${postId}`);
-    // Original post pinned above the reply list, matching the feed's
-    // "Original Posts" ordering so a thread reads top-down.
+    // --- Inline reply composer (below the original post, above replies) ---
+    const replyBox = currentUser ? inlineReplyComposerHtml(postId, data.author?.username || '') : '';
+    // --- Original Post with detailed metadata ---
     let html = `<div class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 px-1">
         <i class="fa-solid fa-thumbtack text-brand-500"></i>Original Post
       </div>`;
+    html += renderMetaRow(data);
     html += renderPostCard(data);
+    html += replyBox;
     html += `<div class="flex items-center justify-between gap-2 px-1 pt-2">
         <span class="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
           <i class="fa-solid fa-comments mr-1 text-brand-500"></i>Replies (${(data.replies || []).length})
@@ -1205,8 +1245,100 @@ async function openThread(postId) {
     container.innerHTML = html;
     parseTwemoji(container);
   } catch (e) {
-    showToast(e.message);
+    container.innerHTML = `<div class="p-6 text-center text-rose-500">${escapeHtml(e.message)}</div>`;
   }
+}
+
+// Detailed metadata row shown above the original post in a thread: full timestamp + visibility.
+function renderMetaRow(p) {
+  return `<div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pb-2 mb-1 border-b border-neutral-200 dark:border-neutral-800 text-[11px] text-neutral-500">
+    <span title="${escapeHtml(p.created_at || '')}"><i class="fa-regular fa-clock mr-1"></i>${escapeHtml(fullTimestamp(p.created_at))}</span>
+    ${p.author?.acct ? `<span class="hidden sm:inline">·</span><span class="hidden sm:inline">@${escapeHtml(p.author.acct)}</span>` : ''}
+    ${visibilityBadgeHtml(p.visibility)}
+  </div>`;
+}
+
+// Inline reply composer: media upload, CW toggle, visibility selector, submit.
+function inlineReplyComposerHtml(postId, username) {
+  return `<div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-brand-500/30 p-3">
+    <div class="flex items-center gap-2 mb-2 text-xs">
+      <i class="fa-solid fa-feather-pointed text-brand-500"></i>
+      <span class="font-semibold">Reply to <span class="text-brand-500">@${escapeHtml(username)}</span></span>
+    </div>
+    <textarea id="inlineReplyInput" rows="2" placeholder="Write a reply…"
+      class="w-full bg-transparent resize-none outline-none text-sm placeholder-neutral-400"></textarea>
+    <div id="inlineReplyCwWrap" class="hidden mb-2">
+      <input id="inlineReplyCw" type="text" placeholder="Content warning (optional)" class="w-full px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-neutral-900 text-sm outline-none" />
+    </div>
+    <div id="inlineReplyMediaPreview" class="flex flex-wrap gap-2 mb-2"></div>
+    <div class="flex items-center justify-between gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+      <div class="flex items-center gap-1.5">
+        <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-500" title="Attach image">
+          <i class="fa-regular fa-image"></i>
+          <input id="inlineReplyMediaFile" type="file" accept="image/*" class="hidden" onchange="handleInlineReplyMedia(this)" />
+        </label>
+        <button type="button" onclick="document.getElementById('inlineReplyCwWrap').classList.toggle('hidden')" class="px-2.5 py-1.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-neutral-500" title="Content Warning">
+          <i class="fa-solid fa-triangle-exclamation mr-1"></i>CW
+        </button>
+        <select id="inlineReplyVis" class="text-xs bg-neutral-100 dark:bg-neutral-900 rounded-xl px-2 py-1.5 outline-none border border-neutral-200 dark:border-neutral-800">
+          <option value="public">Public</option>
+          <option value="unlisted">Unlisted</option>
+          <option value="followers">Followers</option>
+          <option value="direct">Direct</option>
+        </select>
+      </div>
+      <button onclick="submitInlineReply(${postId})" class="px-4 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold text-xs">
+        <i class="fa-solid fa-paper-plane mr-1"></i>Reply
+      </button>
+    </div>
+  </div>`;
+}
+
+let inlineReplyMedia = [];
+function handleInlineReplyMedia(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  apiFetch('/api/media/upload', { method: 'POST', body: fd })
+    .then(media => {
+      inlineReplyMedia.push(media);
+      document.getElementById('inlineReplyMediaPreview').innerHTML = inlineReplyMedia.map((m, i) =>
+        `<div class="relative"><img src="${escapeHtml(m.url)}" class="w-16 h-16 object-cover rounded-xl border border-neutral-200 dark:border-neutral-800" />
+          <button onclick="removeSelectedMedia(${i})" class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-xs">×</button></div>`
+      ).join('');
+      showToast('Image attached 🖼️');
+    })
+    .catch(e => showToast(e.message));
+  input.value = '';
+}
+function removeSelectedMedia(i) {
+  inlineReplyMedia.splice(i, 1);
+  document.getElementById('inlineReplyMediaPreview').innerHTML = inlineReplyMedia.map((m, idx) =>
+    `<div class="relative"><img src="${escapeHtml(m.url)}" class="w-16 h-16 object-cover rounded-xl border border-neutral-200 dark:border-neutral-800" />
+      <button onclick="removeSelectedMedia(${idx})" class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-xs">×</button></div>`
+  ).join('');
+}
+async function submitInlineReply(postId) {
+  if (!currentUser) return openAuthModal('login');
+  const input = document.getElementById('inlineReplyInput');
+  const content = input.value.trim();
+  if (!content && !inlineReplyMedia.length) return showToast('Write a reply first!');
+  try {
+    await apiFetch('/api/posts', {
+      method: 'POST',
+      body: JSON.stringify({
+        content,
+        content_warning: document.getElementById('inlineReplyCw')?.value.trim() || '',
+        visibility: document.getElementById('inlineReplyVis')?.value || 'public',
+        in_reply_to_id: postId,
+        media_ids: inlineReplyMedia.map(m => m.id),
+      }),
+    });
+    inlineReplyMedia = [];
+    showToast('Reply posted 💬');
+    await openThread(postId);
+  } catch (e) { showToast(e.message); }
 }
 
 // --- Media Upload ---
