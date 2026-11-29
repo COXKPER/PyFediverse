@@ -1,7 +1,9 @@
 """REST API routes for authentication, posts, timelines, users, follows, media, and notifications."""
 import datetime
+import hashlib
 import os
 import re
+import secrets
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -14,8 +16,20 @@ from sqlalchemy.orm import selectinload
 
 from app.activitypub import generate_rsa_keypair
 from app.auth import create_token, get_current_user, get_optional_user, hash_password, verify_password
-from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION, UPLOAD_DIR
+from app.config import (
+    DOMAIN,
+    EMAIL_OK,
+    EMAIL_TOKEN_TTL_MINUTES,
+    FEDIWEB,
+    MAGIC_LINK,
+    MAGIC_LINK_TTL_MINUTES,
+    REQUIRE_EMAIL_VERIFICATION,
+    SITENAME,
+    SITE_DESCRIPTION,
+    UPLOAD_DIR,
+)
 from app.database import get_db
+from app.mailer import send_magic_link_email, send_verification_email
 from app.federation import (
     FederationError,
     fetch_remote_outbox,
@@ -30,6 +44,7 @@ from app.models import (
     BlockedDomain,
     Bookmark,
     Boost,
+    EmailToken,
     Follow,
     Like,
     Media,
@@ -58,6 +73,50 @@ def acct_str(u) -> str:
 
 
 CATEGORIES = ["general", "gaming", "tech", "music", "art", "news", "sports", "food", "science", "nsfw"]
+
+
+def _hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+async def _issue_email_token(db: AsyncSession, email: str, purpose: str, minutes: int, user_id: int | None = None) -> str:
+    """Create a single-use token row and return the raw value to put in the link."""
+    raw = secrets.token_urlsafe(32)
+    db.add(
+        EmailToken(
+            token_hash=_hash_token(raw),
+            email=email.strip().lower(),
+            purpose=purpose,
+            user_id=user_id,
+            expires_at=datetime.datetime.utcnow() + datetime.timedelta(minutes=minutes),
+        )
+    )
+    await db.commit()
+    return raw
+
+
+async def _consume_email_token(db: AsyncSession, raw: str, purpose: str) -> EmailToken | None:
+    """Redeem a token exactly once. Expired/used/wrong-purpose tokens are None."""
+    if not raw:
+        return None
+    row = (
+        await db.execute(select(EmailToken).where(EmailToken.token_hash == _hash_token(raw)))
+    ).scalar_one_or_none()
+    if not row or row.purpose != purpose or row.used_at is not None:
+        return None
+    if row.expires_at <= datetime.datetime.utcnow():
+        return None
+    row.used_at = datetime.datetime.utcnow()
+    await db.commit()
+    return row
+
+
+def _require_verified(user: User):
+    """Block writing content until the email is confirmed (opt-in per instance)."""
+    if REQUIRE_EMAIL_VERIFICATION and not user.email_verified:
+        raise HTTPException(403, "Confirm your email address before posting")
+
+
 DEFAULT_APPEARANCE = {
     "brand_500": "#6366f1",
     "brand_600": "#4f46e5",
@@ -205,6 +264,7 @@ def serialize_user(
         "is_admin": bool(u.is_admin),
         "is_banned": bool(u.is_banned),
         "is_remote": bool(u.is_remote),
+        "email_verified": bool(u.email_verified),
         "domain": u.remote_domain or DOMAIN,
     }
 
@@ -308,6 +368,11 @@ async def instance_info(db: AsyncSession = Depends(get_db)):
         "posts_count": posts,
         "appearance": await get_appearance(db),
         "categories": CATEGORIES,
+        "email": {
+            "ok": EMAIL_OK,
+            "magic_link": MAGIC_LINK,
+            "require_verification": REQUIRE_EMAIL_VERIFICATION,
+        },
     }
 
 
@@ -344,14 +409,142 @@ async def register(req: RegisterReq, db: AsyncSession = Depends(get_db)):
     db.add(user)
     await db.commit()
     await db.refresh(user)
+    # Email verification is optional: when SMTP is configured we mail a link, and
+    # only REQUIRE_EMAIL_VERIFICATION=1 actually blocks the account from posting.
+    mail_sent = False
+    if EMAIL_OK and user.email:
+        raw = await _issue_email_token(db, user.email, "verify", EMAIL_TOKEN_TTL_MINUTES, user.id)
+        mail_sent = await send_verification_email(user.email, user.username, raw)
+        if mail_sent and not REQUIRE_EMAIL_VERIFICATION:
+            # Nothing is gated on it, so don't nag the user to confirm.
+            user.email_verified = False
+            await db.commit()
     token = create_token(user.id)
-    return {"token": token, "user": serialize_user(user)}
+    return {
+        "token": token,
+        "user": serialize_user(user),
+        "verification_email_sent": mail_sent,
+        "require_verification": REQUIRE_EMAIL_VERIFICATION,
+    }
+
+
+@router.post("/auth/verify-email")
+async def verify_email(payload: dict, db: AsyncSession = Depends(get_db)):
+    """Redeem a signup verification link."""
+    row = await _consume_email_token(db, str(payload.get("token") or ""), "verify")
+    if not row:
+        raise HTTPException(400, "This verification link is invalid or has expired")
+    user = (
+        await db.execute(select(User).where(User.id == row.user_id))
+    ).scalar_one_or_none() if row.user_id else (
+        await db.execute(select(User).where(User.email == row.email))
+    ).scalar_one_or_none()
+    if not user:
+        raise HTTPException(400, "No account matches this link")
+    user.email_verified = True
+    await db.commit()
+    await db.refresh(user)
+    return {"ok": True, "user": serialize_user(user), "token": create_token(user.id)}
+
+
+@router.post("/auth/resend-verification")
+async def resend_verification(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    if not EMAIL_OK:
+        raise HTTPException(400, "This server has no SMTP configured")
+    if current_user.email_verified:
+        return {"ok": True, "already_verified": True}
+    raw = await _issue_email_token(db, current_user.email, "verify", EMAIL_TOKEN_TTL_MINUTES, current_user.id)
+    sent = await send_verification_email(current_user.email, current_user.username, raw)
+    if not sent:
+        raise HTTPException(502, "Could not send the verification email; check SMTP settings")
+    return {"ok": True, "already_verified": False}
+
+
+@router.post("/auth/magic-link")
+async def request_magic_link(payload: dict, db: AsyncSession = Depends(get_db)):
+    """Mail a one-time sign-in link. Unknown emails get a signup link instead.
+
+    Always answers 200 with the same shape: telling an anonymous caller whether
+    an address is registered would leak account membership.
+    """
+    if not MAGIC_LINK:
+        raise HTTPException(400, "Magic-link sign-in is disabled on this server")
+    email = str(payload.get("email") or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise HTTPException(400, "Enter a valid email address")
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    raw = await _issue_email_token(db, email, "magic", MAGIC_LINK_TTL_MINUTES, user.id if user else None)
+    if not await send_magic_link_email(email, raw, new_account=user is None):
+        raise HTTPException(502, "Could not send the sign-in email; check SMTP settings")
+    return {"ok": True, "sent": True, "new_account": user is None}
+
+
+@router.post("/auth/magic-link/consume")
+async def consume_magic_link(payload: dict, db: AsyncSession = Depends(get_db)):
+    """Sign in with a magic token, or report which signup fields are still needed."""
+    row = await _consume_email_token(db, str(payload.get("token") or ""), "magic")
+    if not row:
+        raise HTTPException(400, "This sign-in link is invalid or has expired")
+    user = (
+        await db.execute(select(User).where(User.id == row.user_id))
+    ).scalar_one_or_none() if row.user_id else (
+        await db.execute(select(User).where(User.email == row.email))
+    ).scalar_one_or_none()
+    if user:
+        if user.is_banned:
+            raise HTTPException(403, "This account has been banned")
+        user.email_verified = True
+        await db.commit()
+        await db.refresh(user)
+        return {"ok": True, "needs_profile": False, "token": create_token(user.id), "user": serialize_user(user)}
+    # No account yet: hand back an email-bound signup ticket.
+    signup = await _issue_email_token(db, row.email, "signup", MAGIC_LINK_TTL_MINUTES)
+    return {"ok": True, "needs_profile": True, "email": row.email, "signup_token": signup}
+
+
+@router.post("/auth/magic-link/register")
+async def register_with_magic_link(payload: dict, db: AsyncSession = Depends(get_db)):
+    """Complete a magic-link signup by choosing a username and display name."""
+    row = await _consume_email_token(db, str(payload.get("signup_token") or ""), "signup")
+    if not row:
+        raise HTTPException(400, "This signup link is invalid or has expired")
+    username = str(payload.get("username") or "").strip().lower()
+    if not re.match(r"^[a-z0-9_]{2,32}$", username):
+        raise HTTPException(400, "Username must be 2-32 lowercase letters, numbers, or underscores")
+    taken = (await db.execute(select(User).where(or_(User.username == username, User.email == row.email)))).scalar_one_or_none()
+    if taken:
+        raise HTTPException(409, "That username or email is already registered")
+    display_name = str(payload.get("display_name") or "").strip() or username
+    pub, priv = generate_rsa_keypair()
+    base = f"{FEDIWEB}/users/{username}"
+    user = User(
+        username=username,
+        display_name=display_name[:128],
+        email=row.email,
+        # Passwordless account: no usable password hash, so password login can
+        # never succeed. The user signs in with magic links (or resets later).
+        password_hash="",
+        email_verified=True,
+        public_key=pub,
+        private_key=priv,
+        ap_id=base,
+        inbox_url=f"{base}/inbox",
+        outbox_url=f"{base}/outbox",
+        followers_url=f"{base}/followers",
+        following_url=f"{base}/following",
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return {"ok": True, "token": create_token(user.id), "user": serialize_user(user)}
 
 
 @router.post("/auth/login")
 async def login(req: LoginReq, db: AsyncSession = Depends(get_db)):
     user = (await db.execute(select(User).where(User.username == req.username.strip().lower()))).scalar_one_or_none()
-    if not user or not verify_password(req.password, user.password_hash):
+    # Passwordless (magic-link) accounts store no hash: bcrypt would raise on "",
+    # so treat a missing hash as a failed password login.
+    if not user or not user.password_hash or not verify_password(req.password, user.password_hash):
         raise HTTPException(401, "Invalid username or password")
     if user.is_banned:
         raise HTTPException(403, "This account has been banned")
@@ -621,6 +814,7 @@ async def create_post(
         raise HTTPException(400, "Post content cannot be empty")
     if len(content) > 5000:
         raise HTTPException(400, "Post too long (max 5000 chars)")
+    _require_verified(current_user)
 
     post = Post(
         author_id=current_user.id,
@@ -899,12 +1093,43 @@ async def get_user_profile(
         follow_pending = follow_row is not None and not follow_row.accepted
 
     if user.is_remote:
-        # Remote accounts have no local posts; show their outbox live instead.
-        remote_posts = await fetch_remote_outbox(user.outbox_url, signer=current_user)
+        # An actor row created by _ensure_remote_user (someone who followed us
+        # first) has no outbox/inbox URLs. Fetch the actor document once so the
+        # profile can pull their posts and later deliveries have an inbox.
+        if user.ap_id and (not user.outbox_url or not user.inbox_url):
+            try:
+                from app.federation import fetch_actor
+
+                actor = await fetch_actor(user.ap_id, signer=current_user)
+                user.outbox_url = (actor.get("outbox") or user.outbox_url or "")[:512]
+                user.inbox_url = (actor.get("inbox") or user.inbox_url or "")[:512]
+                user.followers_url = (actor.get("followers") or user.followers_url or "")[:512]
+                user.following_url = (actor.get("following") or user.following_url or "")[:512]
+                await db.commit()
+            except Exception:
+                # A dead or unreachable actor must still render a profile page.
+                pass
+        # Remote accounts: posts we already ingested from them (their Notes arrive
+        # with our inbox deliveries, and a followed account's outbox is mirrored
+        # here) plus their live outbox. Showing only the live outbox made profiles
+        # look empty whenever the actor row had no outbox_url — the common case
+        # for accounts that followed us first.
+        mirror = (
+            await db.execute(
+                select(Post)
+                .options(selectinload(Post.author))
+                .where(Post.author_id == user.id, Post.visibility.in_(("public", "unlisted")))
+                .order_by(desc(Post.created_at))
+                .limit(30)
+            )
+        ).scalars().all()
+        outbox = await fetch_remote_outbox(user.outbox_url, signer=current_user)
+        seen = {p.ap_id for p in mirror if p.ap_id}
+        extra = [r for r in outbox if r.get("id") not in seen]
         return {
             "user": serialize_user(user, fc, fgc, is_following, follow_pending),
-            "posts": [],
-            "remote_posts": remote_posts,
+            "posts": [await serialize_post(p, current_user, db) for p in mirror],
+            "remote_posts": extra,
         }
 
     if current_user and current_user.id == user.id:

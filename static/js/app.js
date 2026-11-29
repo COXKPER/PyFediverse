@@ -11,6 +11,7 @@ let shareTargetId = null;
 let feedState = { view: 'public', category: '', algoId: null, replies: 'exclude', offset: 0, loading: false, done: false };
 let siteCategories = ['general', 'gaming', 'tech', 'music', 'art', 'news', 'sports', 'food', 'science', 'nsfw'];
 let siteAlgorithms = [];
+let instanceEmail = { ok: false, magic_link: false, require_verification: false };
 const REPLY_FILTER_KEY = 'fedi_hide_replies';
 const API_CACHE_PREFIX = 'pyfed:api:';
 const API_CACHE_TTL = 60 * 1000;
@@ -20,10 +21,24 @@ let localCacheDisabled = false;
 const QUICK_EMOJIS = ['😀','😂','🥰','🥳','🤔','🔥','✨','🚀','🌐','💜','👍','🙌','🎉','👀','💯','☕','🌈','🐾'];
 
 // --- Helpers ---
+// Escapes for both text and attribute contexts. `div.innerHTML` alone leaves
+// ' and " intact, so a display name like O'Brien used to break the surrounding
+// onclick="...('O'Brien')" attribute and make the button unclickable.
 function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str || '';
-  return div.innerHTML;
+  return String(str ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+// Escape a value used INSIDE a JS string literal within an inline handler, e.g.
+// onclick="openProfile('${jsStr(u.username)}')". escapeHtml alone is not enough:
+// the browser decodes &#39; back to ' before the JS runs, so a name like
+// O'Brien still terminated the string and killed the handler (the reported
+// "comment button can't be opened" / dead compose buttons).
+function jsStr(str) {
+  const s = String(str ?? '');
+  if (!/['"\\<>&\r\n]/.test(s)) return s;
+  return s.replace(/\\/g, '\\\\').replace(/['"<>&\r\n]/g,
+    c => ({ "'": "\\'", '"': '&quot;', '<': '\\u003c', '>': '\\u003e', '&': '&amp;', '\r': '', '\n': ' ' }[c]));
 }
 
 // --- Avatar helpers: clean initial badge fallback when an avatar is missing/failed ---
@@ -245,6 +260,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   updateAuthUI();
   await loadSiteAlgorithms();
   await navTo('public');
+  handleEmailLinks();
   registerServiceWorkerPush();
   parseTwemoji(document.body);
 });
@@ -271,6 +287,8 @@ async function loadInstanceStats() {
       document.getElementById('instanceDescription').textContent = info.description;
     }
     if (Array.isArray(info.categories) && info.categories.length) siteCategories = info.categories;
+    if (info.email) instanceEmail = info.email;
+    if (instanceEmail.magic_link) document.getElementById('magicLinkBox')?.classList.remove('hidden');
     if (info.appearance) applyAppearance(info.appearance);
   } catch {}
   loadTrending();
@@ -422,7 +440,7 @@ async function loadTrending() {
     if (!top.length) { card.classList.add('hidden'); return; }
     card.classList.remove('hidden');
     document.getElementById('trendingTags').innerHTML = top.map(([tag, n]) => `
-      <button onclick="globalSearch('#${escapeHtml(tag)}')" class="w-full flex items-center justify-between text-xs hover:text-brand-500 transition">
+      <button onclick="globalSearch('#${jsStr(tag)}')" class="w-full flex items-center justify-between text-xs hover:text-brand-500 transition">
         <span class="text-brand-500"><i class="fa-solid fa-hashtag mr-1"></i>${escapeHtml(tag)}</span>
         <span class="text-neutral-400">${n}</span>
       </button>`).join('');
@@ -612,6 +630,11 @@ function updateAuthUI() {
   const userBox = document.getElementById('userBox');
   const adminBtn = document.getElementById('adminNavBtn');
   const profileAvatar = document.getElementById('mobileProfileAvatar');
+  const verifyBanner = document.getElementById('verifyBanner');
+  if (verifyBanner) {
+    const show = !!currentUser && instanceEmail.ok && !currentUser.email_verified;
+    verifyBanner.classList.toggle('hidden', !show);
+  }
 
   if (currentUser) {
     authEls.forEach(el => el.classList.remove('hidden'));
@@ -1026,7 +1049,7 @@ function postMenuHtml(p) {
     <div id="postMenu-${p.id}" class="post-menu hidden absolute right-0 top-9 z-20 w-44 bg-[#ffffff] dark:bg-[#1c1c1c] rounded-xl border border-neutral-200 dark:border-neutral-700 shadow-xl text-sm py-1">
       <button onclick="copyPostLink(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-link w-4 text-brand-500"></i>Copy Link</button>
       ${p.ap_id ? `<a href="${escapeHtml(p.ap_id)}" target="_blank" rel="noopener" class="w-full block text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-arrow-up-right-from-square w-4 text-neutral-400"></i>View Original</a>` : ''}
-      ${!isOwner ? `<button onclick="toggleMute('${escapeHtml(p.author.username)}',${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-user-slash w-4 text-amber-500"></i>Mute @${escapeHtml(p.author.username)}</button>` : ''}
+      ${!isOwner ? `<button onclick="toggleMute('${jsStr(p.author.username)}',${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-user-slash w-4 text-amber-500"></i>Mute @${escapeHtml(p.author.username)}</button>` : ''}
       ${isOwner ? `<button onclick="deletePost(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 text-rose-500"><i class="fa-regular fa-trash-can w-4"></i>Delete</button>` : ''}
     </div>
   </div>`;
@@ -1059,7 +1082,7 @@ function renderPostCard(p) {
     : '';
   const bodySafe = cwHtml ? '' : escapeHtml(p.content);
   const catHtml = p.category && p.category !== 'general'
-    ? `<button onclick="setFeedCategory('${escapeHtml(p.category)}')" class="mt-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-500 text-[10px] font-semibold uppercase tracking-wide hover:bg-brand-500/20 transition"><i class="fa-solid ${categoryIcon(p.category)}"></i>${escapeHtml(p.category)}</button>`
+    ? `<button onclick="setFeedCategory('${jsStr(p.category)}')" class="mt-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-500 text-[10px] font-semibold uppercase tracking-wide hover:bg-brand-500/20 transition"><i class="fa-solid ${categoryIcon(p.category)}"></i>${escapeHtml(p.category)}</button>`
     : '';
   const replyHint = p.in_reply_to_id
     ? `<span class="text-[10px] text-neutral-400"><i class="fa-solid fa-reply mr-1"></i>reply</span>`
@@ -1071,10 +1094,10 @@ function renderPostCard(p) {
   return `
     <article id="post-${p.id}" class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm fade-in">
       <div class="flex items-start gap-3">
-        <div onclick="openProfile('${escapeHtml(p.author.username)}')" class="cursor-pointer">${avatarImgHtml(p.author.display_name || p.author.username, p.author.avatar_url, 'w-11 h-11', 'border border-neutral-200 dark:border-neutral-800')}</div>
+        <div onclick="openProfile('${jsStr(p.author.username)}')" class="cursor-pointer">${avatarImgHtml(p.author.display_name || p.author.username, p.author.avatar_url, 'w-11 h-11', 'border border-neutral-200 dark:border-neutral-800')}</div>
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2 min-w-0 cursor-pointer" onclick="openProfile('${escapeHtml(p.author.username)}')">
+            <div class="flex items-center gap-2 min-w-0 cursor-pointer" onclick="openProfile('${jsStr(p.author.username)}')">
               <span class="font-bold text-sm truncate hover:underline">${escapeHtml(p.author.display_name)}</span>
               <span class="text-xs text-neutral-500 truncate">@${escapeHtml(p.author.acct)}</span>
               ${replyHint}
@@ -1093,7 +1116,7 @@ function renderPostCard(p) {
 
           <!-- Unified action row: Reply, Boost, Favorite, Bookmark, Share -->
           <div class="mt-3 pt-2 grid grid-cols-5 gap-1 text-neutral-500 text-xs border-t border-neutral-200 dark:border-neutral-800">
-              <button onclick="startReply(${p.id}, '${escapeHtml(p.author.username)}')" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-brand-500/10 hover:text-brand-500 transition" title="Reply">
+              <button onclick="startReply(${p.id}, '${jsStr(p.author.username)}')" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-brand-500/10 hover:text-brand-500 transition" title="Reply">
                 <i class="fa-regular fa-comment"></i><span>${p.replies_count}</span>
               </button>
               <button onclick="toggleBoost(${p.id})" id="boost-btn-${p.id}" class="flex flex-col items-center gap-1 py-1.5 rounded-lg hover:bg-emerald-500/10 hover:text-emerald-500 transition ${p.boosted ? 'text-emerald-500' : ''}" title="Boost">
@@ -1110,7 +1133,7 @@ function renderPostCard(p) {
               </button>
           </div>
           ${!isOwner ? `<div class="mt-1 flex justify-end">
-            <button onclick="openReportModal({ postId: ${p.id}, userId: ${p.author.id}, label: 'Reporting post by @${escapeHtml(p.author.username)}' })" class="text-neutral-400 hover:text-rose-500 transition text-[10px]" title="Report post"><i class="fa-regular fa-flag mr-1"></i>Report</button>
+            <button onclick="openReportModal({ postId: ${p.id}, userId: ${p.author.id}, label: 'Reporting post by @${jsStr(p.author.username)}' })" class="text-neutral-400 hover:text-rose-500 transition text-[10px]" title="Report post"><i class="fa-regular fa-flag mr-1"></i>Report</button>
           </div>` : ''}
         </div>
       </div>
@@ -1430,8 +1453,8 @@ async function openProfile(username) {
     const followBtn = isSelf
       ? `<button onclick="openEditProfile()" class="px-4 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold"><i class="fa-solid fa-pen-to-square mr-1"></i>Edit Profile</button>`
       : `<div class="flex items-center gap-2">
-           <button onclick="toggleFollow('${escapeHtml(u.username)}')" id="followBtn" class="px-4 py-1.5 rounded-xl ${u.is_following ? 'bg-neutral-200 dark:bg-neutral-800' : 'bg-brand-500 text-white'} text-xs font-semibold">${u.is_following ? 'Following ✓' : (u.follow_pending ? 'Requested ⏳' : 'Follow +')}</button>
-           <button onclick="openReportModal({ userId: ${u.id}, label: 'Reporting user @${escapeHtml(u.username)}' })" class="px-2.5 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 text-neutral-500 hover:text-rose-500 text-xs" title="Report user"><i class="fa-regular fa-flag"></i></button>
+           <button onclick="toggleFollow('${jsStr(u.username)}')" id="followBtn" class="px-4 py-1.5 rounded-xl ${u.is_following ? 'bg-neutral-200 dark:bg-neutral-800' : 'bg-brand-500 text-white'} text-xs font-semibold">${u.is_following ? 'Following ✓' : (u.follow_pending ? 'Requested ⏳' : 'Follow +')}</button>
+           <button onclick="openReportModal({ userId: ${u.id}, label: 'Reporting user @${jsStr(u.username)}' })" class="px-2.5 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 text-neutral-500 hover:text-rose-500 text-xs" title="Report user"><i class="fa-regular fa-flag"></i></button>
          </div>`;
 
     const bannerHtml = u.header_url
@@ -1473,13 +1496,18 @@ async function openProfile(username) {
     }
     if (u.is_remote) {
       const remote = data.remote_posts || [];
-      html += `<div class="flex items-center justify-between px-1 pt-1">
-          <span class="text-xs text-neutral-500"><i class="fa-solid fa-earth-americas mr-1"></i>Latest from ${escapeHtml(u.domain)}</span>
-          <a href="${escapeHtml(u.ap_id || '#')}" target="_blank" rel="noopener" class="text-xs text-brand-500 hover:underline">Open original</a>
-        </div>`;
-      html += remote.length
-        ? remote.map(r => renderRemotePost(r, u)).join('')
-        : `<div class="text-center py-8 text-neutral-400 text-sm">No public posts available from this server.</div>`;
+      // Locally-mirrored posts already rendered above; only the live outbox
+      // extras need their own header, and the empty state must not claim there
+      // are no posts when the mirror had some.
+      if (remote.length) {
+        html += `<div class="flex items-center justify-between px-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
+            <span><i class="fa-solid fa-earth-americas mr-1 text-brand-500"></i>Latest from ${escapeHtml(u.domain)}</span>
+            <a href="${escapeHtml(u.ap_id || '#')}" target="_blank" rel="noopener" class="normal-case text-brand-500 hover:underline">Open original</a>
+          </div>`;
+        html += remote.map(r => renderRemotePost(r, u)).join('');
+      } else if (!data.posts.length) {
+        html += `<div class="text-center py-8 text-neutral-400 text-sm">No public posts available from this server yet.</div>`;
+      }
     } else if (!data.posts.length && !boosted.length) {
       html += `<div class="text-center py-8 text-neutral-400 text-sm">No posts yet.</div>`;
     }
@@ -1515,7 +1543,7 @@ function renderRemotePost(r, u) {
           <div class="mt-1.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words">${escapeHtml(r.content)}</div>
           <div class="mt-3 pt-2 flex items-center gap-3 text-xs text-neutral-500">
             <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener" class="hover:text-brand-500"><i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>View on origin</a>
-            <button onclick="openShareModalRemote('${escapeHtml(r.url)}')" class="hover:text-brand-500"><i class="fa-solid fa-share-nodes mr-1"></i>Share</button>
+            <button onclick="openShareModalRemote('${jsStr(r.url)}')" class="hover:text-brand-500"><i class="fa-solid fa-share-nodes mr-1"></i>Share</button>
           </div>
         </div>
       </div>
@@ -1642,7 +1670,7 @@ async function smartExploreQuery(q, container) {
             <div class="text-xs text-slate-500 truncate">@${escapeHtml(r.acct)}</div>
             ${r.bio ? `<div class="text-xs text-slate-400 truncate mt-0.5">${escapeHtml(r.bio)}</div>` : ''}
           </div>
-          <button onclick="importRemote('${escapeHtml(r.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold shrink-0">Follow</button>
+          <button onclick="importRemote('${jsStr(r.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold shrink-0">Follow</button>
         </div>`).join('');
     }
     parseTwemoji(container);
@@ -1654,10 +1682,10 @@ async function smartExploreQuery(q, container) {
 function userCardHtml(u) {
   const isRemote = !!u.is_remote;
   const followBtn = isRemote
-    ? `<button onclick="event.stopPropagation(); importRemote('${escapeHtml(u.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold shrink-0">Follow</button>`
-    : `<button onclick="event.stopPropagation(); toggleFollow('${escapeHtml(u.username)}')" class="text-xs px-3 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 shrink-0">Follow</button>`;
+    ? `<button onclick="event.stopPropagation(); importRemote('${jsStr(u.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold shrink-0">Follow</button>`
+    : `<button onclick="event.stopPropagation(); toggleFollow('${jsStr(u.username)}')" class="text-xs px-3 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 shrink-0">Follow</button>`;
   return `
-    <div onclick="openProfile('${escapeHtml(u.username)}')" class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3 cursor-pointer hover:border-brand-500 transition">
+    <div onclick="openProfile('${jsStr(u.username)}')" class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3 cursor-pointer hover:border-brand-500 transition">
       ${avatarImgHtml(u.display_name || u.username, u.avatar_url, 'w-11 h-11', '')}
       <div class="min-w-0 flex-1">
         <div class="font-bold text-sm truncate">${escapeHtml(u.display_name)}</div>
@@ -1712,7 +1740,7 @@ async function loadNotifications() {
         <div class="flex items-center gap-3">
           <img src="${escapeHtml(n.from_user?.avatar_url || '/static/default-avatar.svg')}" class="w-9 h-9 rounded-full object-cover" />
           <div class="text-sm">
-            <span class="font-bold cursor-pointer hover:underline" onclick="openProfile('${escapeHtml(n.from_user?.username || '')}')">${escapeHtml(n.from_user?.display_name || 'Someone')}</span>
+            <span class="font-bold cursor-pointer hover:underline" onclick="openProfile('${jsStr(n.from_user?.username || '')}')">${escapeHtml(n.from_user?.display_name || 'Someone')}</span>
             <span class="text-slate-500"> ${icons[n.type] || n.type}</span>
           </div>
         </div>
@@ -1799,7 +1827,8 @@ async function submitAuth(e) {
     await loadInstanceStats();
     await refreshCurrentView();
     registerServiceWorkerPush();
-    showToast(`Welcome, @${currentUser.username}! 🎉`);
+    if (data.verification_email_sent) showToast('Check your inbox to verify your email 📧');
+    else showToast(`Welcome, @${currentUser.username}! 🎉`);
   } catch (err) {
     errEl.textContent = err.message;
     errEl.classList.remove('hidden');
@@ -1813,6 +1842,109 @@ function logout() {
   updateAuthUI();
   navTo('public');
   showToast('Signed out');
+}
+
+// --- Passwordless magic-link sign-in ---
+function openMagicModal() {
+  closeAuthModal();
+  document.getElementById('magicError').classList.add('hidden');
+  document.getElementById('magicRequestStep').classList.remove('hidden');
+  document.getElementById('magicSentStep').classList.add('hidden');
+  document.getElementById('magicProfileStep').classList.add('hidden');
+  document.getElementById('magicModal').classList.remove('hidden');
+  document.getElementById('magicEmail').focus();
+}
+function closeMagicModal() {
+  document.getElementById('magicModal').classList.add('hidden');
+}
+async function requestMagicLink() {
+  const email = document.getElementById('magicEmail').value.trim();
+  const errEl = document.getElementById('magicError');
+  errEl.classList.add('hidden');
+  try {
+    await apiFetch('/api/auth/magic-link', { method: 'POST', body: JSON.stringify({ email }) });
+    document.getElementById('magicRequestStep').classList.add('hidden');
+    document.getElementById('magicSentStep').classList.remove('hidden');
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.classList.remove('hidden');
+  }
+}
+let magicSignupToken = '';
+async function completeMagicSignup() {
+  const errEl = document.getElementById('magicError');
+  errEl.classList.add('hidden');
+  try {
+    const data = await apiFetch('/api/auth/magic-link/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        signup_token: magicSignupToken,
+        username: document.getElementById('magicUsername').value.trim(),
+        display_name: document.getElementById('magicDisplayName').value.trim(),
+      }),
+    });
+    finishLogin(data.token, data.user);
+    closeMagicModal();
+    showToast(`Welcome, @${data.user.username}! 🎉`);
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.classList.remove('hidden');
+  }
+}
+async function resendVerification() {
+  try {
+    const res = await apiFetch('/api/auth/resend-verification', { method: 'POST' });
+    showToast(res.already_verified ? 'Already verified ✅' : 'Verification email sent 📧');
+    if (res.already_verified && currentUser) { currentUser.email_verified = true; updateAuthUI(); }
+  } catch (e) { showToast(e.message, 'error'); }
+}
+// Shared tail of every successful login path.
+function finishLogin(newToken, user) {
+  token = newToken;
+  currentUser = user;
+  localStorage.setItem('fedi_token', token);
+  updateAuthUI();
+  loadInstanceStats();
+  refreshCurrentView();
+  registerServiceWorkerPush();
+}
+
+// --- Emailed link landing: /?verify=... (confirm email) or /?magic=... (sign in) ---
+async function handleEmailLinks() {
+  const params = new URLSearchParams(window.location.search);
+  const verifyTok = params.get('verify');
+  const magicTok = params.get('magic');
+  if (verifyTok) {
+    history.replaceState(null, '', '/');
+    try {
+      const data = await apiFetch('/api/auth/verify-email', { method: 'POST', body: JSON.stringify({ token: verifyTok }) });
+      finishLogin(data.token, data.user);
+      showToast('Email verified ✅');
+    } catch (e) {
+      showToast(e.message, 'error');
+    }
+  } else if (magicTok) {
+    history.replaceState(null, '', '/');
+    try {
+      const data = await apiFetch('/api/auth/magic-link/consume', { method: 'POST', body: JSON.stringify({ token: magicTok }) });
+      if (data.needs_profile) {
+        // New email: ask for username/display name, bound to a one-time ticket.
+        magicSignupToken = data.signup_token;
+        document.getElementById('magicRequestStep').classList.add('hidden');
+        document.getElementById('magicSentStep').classList.add('hidden');
+        document.getElementById('magicProfileStep').classList.remove('hidden');
+        document.getElementById('magicModal').classList.remove('hidden');
+        document.getElementById('magicUsername').value = '';
+        document.getElementById('magicDisplayName').value = '';
+        document.getElementById('magicUsername').focus();
+      } else {
+        finishLogin(data.token, data.user);
+        showToast(`Welcome back, @${data.user.username}! 🎉`);
+      }
+    } catch (e) {
+      showToast(e.message, 'error');
+    }
+  }
 }
 
 function openEditProfile() {
@@ -2152,7 +2284,7 @@ async function loadAlgorithms() {
             <button onclick="viewAlgoCode(${a.id})" class="px-3 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-medium">
               <i class="fa-solid fa-code mr-1"></i>View Code
             </button>
-            <button onclick="runAlgorithmFeed(${a.id}, '${escapeHtml(a.name)}')" class="px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">
+            <button onclick="runAlgorithmFeed(${a.id}, '${jsStr(a.name)}')" class="px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold">
               <i class="fa-solid fa-play mr-1"></i>Use Feed
             </button>
           </div>

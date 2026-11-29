@@ -18,6 +18,9 @@ class User(Base):
     is_banned = Column(Boolean, default=False)
     is_remote = Column(Boolean, default=False)
     remote_domain = Column(String(256), default="")
+    # False until the signup verification link is followed. Only enforced when
+    # the admin sets REQUIRE_EMAIL_VERIFICATION=1.
+    email_verified = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     # ActivityPub fields
     public_key = Column(Text, default="")
@@ -199,3 +202,21 @@ class Setting(Base):
     key = Column(String(64), primary_key=True)
     value = Column(Text, default="")
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
+class EmailToken(Base):
+    """One-time emailed token.
+
+    `purpose` is "verify" (confirm a signup email) or "magic" (passwordless
+    sign-in, which may also create the account). Only a SHA-256 of the token is
+    stored, so a leaked database cannot be replayed as a login.
+    """
+    __tablename__ = "email_tokens"
+    id = Column(Integer, primary_key=True, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    email = Column(String(256), nullable=False, index=True)
+    purpose = Column(String(16), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)

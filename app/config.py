@@ -61,3 +61,26 @@ JWT_EXPIRE_HOURS = 72
 # (the UI surfaces an "owned by instance admin" note).
 VAPID_KEYS = os.getenv("VAPID_KEYS", "")  # JSON: {"public": "...", "private": "..."}
 VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", f"mailto:admin@{DOMAIN}")
+
+# --- Email (SMTP) ---
+# Used for signup verification links and passwordless magic-link sign-in.
+# Leave SMTP_HOST empty to disable both; the API then reports email_ok=false and
+# the UI hides the magic-link button instead of failing at send time.
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587") or 587)
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", "").strip() or (SMTP_USER or f"noreply@{DOMAIN}")
+# STARTTLS on 587 (default), implicit TLS on 465, plaintext only when explicitly 0.
+SMTP_TLS = os.getenv("SMTP_TLS", "starttls").strip().lower()  # starttls | ssl | none
+SMTP_TIMEOUT = int(os.getenv("SMTP_TIMEOUT", "15") or 15)
+EMAIL_OK = bool(SMTP_HOST)
+
+# Require a verified email before an account may post. Off by default so existing
+# installs keep working; enable with REQUIRE_EMAIL_VERIFICATION=1 once SMTP works.
+REQUIRE_EMAIL_VERIFICATION = os.getenv("REQUIRE_EMAIL_VERIFICATION", "0") == "1"
+
+# Passwordless sign-in. MAGIC_LINK=1 on the server sends one-time login links.
+MAGIC_LINK = os.getenv("MAGIC_LINK", "0") == "1" and EMAIL_OK
+MAGIC_LINK_TTL_MINUTES = int(os.getenv("MAGIC_LINK_TTL_MINUTES", "20") or 20)
+EMAIL_TOKEN_TTL_MINUTES = int(os.getenv("EMAIL_TOKEN_TTL_MINUTES", "1440") or 1440)
