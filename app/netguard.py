@@ -43,10 +43,11 @@ async def ensure_public_url(url: str) -> str:
 
 
 async def safe_get(client, url: str, **kwargs):
-    """GET that re-validates every redirect hop against the public-host rule."""
+    """GET/POST that re-validates every redirect hop against the public-host rule."""
+    method = kwargs.pop("method", "GET").lower()
     for _ in range(MAX_REDIRECTS + 1):
         await ensure_public_url(url)
-        resp = await client.get(url, follow_redirects=False, **kwargs)
+        resp = await getattr(client, method)(url, follow_redirects=False, **kwargs)
         location = resp.headers.get("location")
         if resp.status_code in _REDIRECT_CODES and location:
             url = str(resp.url.join(location))

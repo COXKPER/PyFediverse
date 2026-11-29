@@ -26,3 +26,10 @@ IMAGE_CACHE_MAX_AGE_DAYS = 3
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static", "uploads")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 72
+
+# Web Push (VAPID). Set VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY (URL-safe base64, 65/32 bytes)
+# in .env; the two are derived from the same curve so either pair works. If unset, the
+# server still accepts subscriptions but cannot deliver notifications until configured
+# (the UI surfaces an "owned by instance admin" note).
+VAPID_KEYS = os.getenv("VAPID_KEYS", "")  # JSON: {"public": "...", "private": "..."}
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", f"mailto:admin@{DOMAIN}")

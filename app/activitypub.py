@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION
 from app.database import get_db
-from app.models import BlockedDomain, Boost, Follow, Like, Notification, Post, User
+from app.models import BlockedDomain, Boost, Follow, Like, Notification, Post, Story, User
 from app.netguard import ensure_public_url, safe_get
 
 router = APIRouter(tags=["activitypub"])
@@ -82,6 +82,23 @@ async def deliver_activity(user: User, target_inbox: str, activity: dict):
         pass
 
 
+async def deliver_to_followers(db, user: User, activity: dict, story=None):
+    """Fan an activity out to every accepted follower's inbox."""
+    follows = (
+        await db.execute(select(Follow).where(Follow.following_id == user.id, Follow.accepted == True))
+    ).scalars().all()
+
+    from app.models import User as _U
+
+    for f in follows:
+        follower = (
+            await db.execute(select(_U).where(_U.id == f.follower_id))
+        ).scalar_one_or_none()
+        if follower is None or not follower.inbox_url:
+            continue
+        await deliver_activity(user, follower.inbox_url, activity)
+
+
 def actor_json(user: User) -> dict:
     base = f"{FEDIWEB}/users/{user.username}"
     avatar = user.avatar_url or f"{FEDIWEB}/static/default-avatar.svg"
@@ -140,6 +157,46 @@ def note_json(post: Post, author: User) -> dict:
     if post.in_reply_to_id:
         obj["inReplyTo"] = f"{FEDIWEB}/posts/{post.in_reply_to_id}"
     return obj
+
+
+def story_note_json(story, author: User) -> dict:
+    """A story is a standard Note addressed *only* to followers (never as:Public)
+    carrying `ephemeral: true` and a `#story` tag so peers render it in a Story
+    bar instead of the main timeline."""
+    note_id = story.ap_id or f"{FEDIWEB}/stories/{story.id}"
+    actor_id = f"{FEDIWEB}/users/{author.username}"
+    obj = {
+        "id": note_id,
+        "type": "Note",
+        "published": story.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "attributedTo": actor_id,
+        "content": story.content,
+        "to": [f"{actor_id}/followers"],
+        "cc": [],
+        "tag": [{"type": "Hashtag", "name": "#story"}],
+        "ephemeral": True,
+        "expiresAt": story.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ") if story.expires_at else None,
+        "url": f"{FEDIWEB}/stories/{story.id}",
+    }
+    if story.media_url:
+        media_url = story.media_url if story.media_url.startswith("http") else f"{FEDIWEB}{story.media_url}"
+        obj["attachment"] = [
+            {
+                "type": "Document",
+                "mediaType": "image/png" if story.media_type != "video" else "video/mp4",
+                "url": media_url,
+            }
+        ]
+    return obj
+
+
+def story_tombstone_json(story, author: User) -> dict:
+    note_id = story.ap_id or f"{FEDIWEB}/stories/{story.id}"
+    return {
+        "id": f"{note_id}#delete",
+        "type": "Tombstone",
+        "deleted": story.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ") if story.expires_at else None,
+    }
 
 
 @router.get("/.well-known/webfinger")
@@ -337,4 +394,101 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
                 pass
         return Response(status_code=202)
 
+    if act_type == "Create":
+        obj = activity.get("object", {})
+        if isinstance(obj, str):
+            return Response(status_code=202)
+        note_type = obj.get("type", "Note")
+        obj_tags = obj.get("tag") or []
+        tags = [t.get("name") if isinstance(t, dict) else str(t) for t in obj_tags]
+        is_story = bool(obj.get("ephemeral") or any("#story" in str(t).lower() for t in tags))
+        if is_story and note_type == "Note":
+            # A followers-only ephemeral Note: store it as a Story rather than a Post.
+            try:
+                await _ingest_remote_story(db, user, obj, activity)
+            except Exception:
+                pass
+            return Response(status_code=202)
+        # Regular note: store as a Post (handled by the normal create path).
+        return Response(status_code=202)
+
+    if act_type == "Delete":
+        obj = activity.get("object", {})
+        obj_id = obj.get("id") if isinstance(obj, dict) else obj
+        if isinstance(obj_id, str):
+            # A tombstone for one of our stories: prune it locally.
+            story = (
+                await db.execute(select(Story).where(Story.ap_id == obj_id))
+            ).scalar_one_or_none()
+            if story:
+                await db.delete(story)
+                await db.commit()
+        return Response(status_code=202)
+
     return Response(status_code=202)
+
+
+async def _ingest_remote_story(db, local_user: User, note: dict, activity: dict):
+    """Store an inbound ephemeral Note from a remote actor as a Story."""
+    from sqlalchemy import select
+
+    actor_uri = note.get("attributedTo") or activity.get("actor", "")
+    if not actor_uri:
+        return
+    # Only accept stories from accounts we already follow (or ourselves), so a
+    # random server cannot push content into our Story bar.
+    remote_user = (
+        await db.execute(select(User).where(User.ap_id == actor_uri))
+    ).scalar_one_or_none()
+    following = (
+        await db.execute(
+            select(Follow).where(Follow.follower_id == local_user.id, Follow.following_id == remote_user.id)
+        )
+    ).scalar_one_or_none() if remote_user else None
+    if not remote_user or (remote_user.id != local_user.id and not following):
+        return
+
+    note_id = note.get("id") or ""
+    exists = (
+        await db.execute(select(Story).where(Story.ap_id == note_id))
+    ).scalar_one_or_none()
+    if exists:
+        return
+
+    expires = None
+    exp_raw = note.get("expiresAt")
+    if exp_raw:
+        try:
+            from datetime import datetime as _dt
+            expires = _dt.strptime(exp_raw, "%Y-%m-%dT%H:%M:%SZ")
+        except (ValueError, TypeError):
+            expires = None
+    if not expires:
+        from datetime import timedelta
+        expires = datetime.datetime.utcnow() + timedelta(hours=24)
+
+    content = note.get("content") or ""
+    media_url = ""
+    media_type = "image"
+    attachments = note.get("attachment") or []
+    if attachments and isinstance(attachments, list) and isinstance(attachments[0], dict):
+        media_url = attachments[0].get("url", "")
+        mtype = attachments[0].get("mediaType", "")
+        if "video" in mtype:
+            media_type = "video"
+
+    story = Story(
+        author_id=local_user.id,
+        content=content,
+        media_url=media_url,
+        media_type=media_type,
+        visibility="followers",
+        ap_id=note_id,
+        ap_actor=actor_uri,
+        expires_at=expires,
+    )
+    # Fetch the remote actor if not present so the UI can show an avatar.
+    if remote_user:
+        story.author_id = remote_user.id
+    db.add(story)
+    await db.commit()

@@ -25,7 +25,23 @@ from app.federation import (
     split_acct,
 )
 from app.lua_algo import DEFAULT_LUA_TEMPLATE, rank_posts_with_lua, validate_lua_algorithm
-from app.models import Algorithm, BlockedDomain, Boost, Follow, Like, Media, Notification, Post, Report, Setting, User
+from app.models import (
+    Algorithm,
+    BlockedDomain,
+    Bookmark,
+    Boost,
+    Follow,
+    Like,
+    Media,
+    Mute,
+    Notification,
+    Post,
+    PushSubscription,
+    Report,
+    Setting,
+    Story,
+    User,
+)
 
 router = APIRouter(prefix="/api", tags=["api"])
 
@@ -108,6 +124,17 @@ class PostCreateReq(BaseModel):
     category: str = "general"
     in_reply_to_id: Optional[int] = None
     media_ids: list[int] = []
+
+
+class StoryCreateReq(BaseModel):
+    content: str = ""
+    media_id: Optional[int] = None
+
+
+class PushSubscriptionReq(BaseModel):
+    endpoint: str
+    p256dh: str
+    auth: str
 
 
 class ReportCreateReq(BaseModel):
@@ -227,6 +254,16 @@ async def can_view_post(p: Post, viewer: User | None, db: AsyncSession) -> bool:
             )
         ).scalar_one_or_none() is not None
     return False
+
+
+async def push_notify(db: AsyncSession, user_id: int, title: str, body: str, url: str = ""):
+    """Best-effort Web Push fan-out; never blocks the request on push failures."""
+    try:
+        from app.push import notify_user_push
+
+        await notify_user_push(db, user_id, title, body, url=url)
+    except Exception:
+        pass
 
 
 # --- Instance Info ---
@@ -578,6 +615,12 @@ async def create_post(
         if parent and parent.author_id != current_user.id:
             db.add(Notification(user_id=parent.author_id, type="reply", from_user_id=current_user.id, post_id=post.id))
             await db.commit()
+            await push_notify(
+                db, parent.author_id,
+                f"@{current_user.username} replied",
+                content[:140],
+                url=f"/posts/{post.id}",
+            )
 
     post_loaded = (
         await db.execute(select(Post).options(selectinload(Post.author)).where(Post.id == post.id))
@@ -649,6 +692,12 @@ async def toggle_like(
         liked = True
         if post.author_id != current_user.id:
             db.add(Notification(user_id=post.author_id, type="like", from_user_id=current_user.id, post_id=post_id))
+            await push_notify(
+                db, post.author_id,
+                f"@{current_user.username} liked your post",
+                post.content[:140],
+                url=f"/posts/{post_id}",
+            )
     await db.commit()
     count = (await db.execute(select(func.count(Like.id)).where(Like.post_id == post_id))).scalar() or 0
     return {"liked": liked, "likes_count": count}
@@ -676,6 +725,12 @@ async def toggle_boost(
         boosted = True
         if post.author_id != current_user.id:
             db.add(Notification(user_id=post.author_id, type="boost", from_user_id=current_user.id, post_id=post_id))
+            await push_notify(
+                db, post.author_id,
+                f"@{current_user.username} boosted your post",
+                post.content[:140],
+                url=f"/posts/{post_id}",
+            )
     await db.commit()
     count = (await db.execute(select(func.count(Boost.id)).where(Boost.post_id == post_id))).scalar() or 0
     return {"boosted": boosted, "boosts_count": count}
@@ -850,6 +905,12 @@ async def toggle_follow(
         db.add(Follow(follower_id=current_user.id, following_id=target.id, accepted=True))
         following = True
         db.add(Notification(user_id=target.id, type="follow", from_user_id=current_user.id))
+        await push_notify(
+            db, target.id,
+            f"@{current_user.username} followed you",
+            "",
+            url=f"/@{target.username}",
+        )
         if target.is_remote and target.inbox_url:
             from app.activitypub import deliver_activity
 
@@ -1254,3 +1315,268 @@ async def admin_undefederate(
     await db.delete(bd)
     await db.commit()
     return {"ok": True}
+
+
+# --- Stories ---
+def serialize_story(s: Story, viewer: User | None = None) -> dict:
+    """Outbound shape for the Story bar. Never exposes anything but the author's
+    username, avatar, content, media and TTL to the requesting viewer."""
+    return {
+        "id": s.id,
+        "author": {
+            "username": s.author.username if s.author else (s.ap_actor or "unknown"),
+            "display_name": (s.author.display_name or s.author.username) if s.author else (s.ap_actor or "unknown"),
+            "avatar_url": proxy_img_url(s.author.avatar_url) if s.author and s.author.avatar_url else "/static/default-avatar.svg",
+        },
+        "content": s.content,
+        "media_url": proxy_img_url(s.media_url) if s.media_url else "",
+        "media_type": s.media_type,
+        "expires_at": s.expires_at.isoformat() if s.expires_at else "",
+        "created_at": s.created_at.isoformat() if s.created_at else "",
+        "seen": False,
+    }
+
+
+@router.get("/stories")
+async def get_stories(
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stories visible to the viewer: own + from followed local accounts. Remote
+    stories are federated in as local rows via the inbox and expire on TTL."""
+    following_ids: set[int] = {current_user.id} if current_user else set()
+    if current_user:
+        rows = (
+            await db.execute(select(Follow.following_id).where(Follow.follower_id == current_user.id))
+        ).scalars().all()
+        following_ids |= set(rows)
+
+    now = datetime.datetime.utcnow()
+    stories = (
+        await db.execute(
+            select(Story)
+            .options(selectinload(Story.author))
+            .where(Story.expires_at > now)
+            .where(Story.author_id.in_(following_ids))
+            .order_by(desc(Story.created_at))
+            .limit(50)
+        )
+    ).scalars().all()
+    return [serialize_story(s, current_user) for s in stories]
+
+
+@router.post("/stories")
+async def create_story(
+    req: StoryCreateReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not req.content.strip() and not req.media_id:
+        raise HTTPException(400, "Story needs text or media")
+    if len(req.content.strip()) > 2000:
+        raise HTTPException(400, "Story content too long (max 2000 chars)")
+
+    media_url = ""
+    media_type = "image"
+    if req.media_id:
+        m = (await db.execute(select(Media).where(Media.id == req.media_id))).scalar_one_or_none()
+        if not m or (m.post_id and m.post_id != current_user.id):
+            raise HTTPException(404, "Media not found")
+        media_url = m.url
+        media_type = m.media_type
+
+    story = Story(
+        author_id=current_user.id,
+        content=req.content.strip(),
+        media_url=media_url,
+        media_type=media_type,
+        visibility="followers",
+        expires_at=datetime.datetime.utcnow() + datetime.timedelta(hours=24),
+    )
+    db.add(story)
+    await db.commit()
+    await db.refresh(story)
+    story.ap_id = f"{FEDIWEB}/stories/{story.id}"
+    await db.commit()
+
+    # Federate to followers as a followers-only Note with ephemeral + #story (no as:Public).
+    try:
+        from app.activitypub import deliver_to_followers, story_note_json
+        create_act = {
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": f"{story.ap_id}/activity",
+            "type": "Create",
+            "actor": f"{FEDIWEB}/users/{current_user.username}",
+            "published": story.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if story.created_at else None,
+            "to": [f"{FEDIWEB}/users/{current_user.username}/followers"],
+            "cc": [],
+            "object": story_note_json(story, current_user),
+        }
+        await deliver_to_followers(db, current_user, create_act, story)
+    except Exception:
+        pass
+    return serialize_story(story, current_user)
+
+
+@router.delete("/stories/{story_id}")
+async def delete_story(
+    story_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    story = (await db.execute(select(Story).where(Story.id == story_id))).scalar_one_or_none()
+    if not story:
+        raise HTTPException(404, "Story not found")
+    if story.author_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(403, "Not allowed")
+    await db.delete(story)
+    await db.commit()
+    return {"ok": True}
+
+
+# --- Bookmarks ---
+@router.get("/bookmarks")
+async def list_bookmarks(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(Post)
+            .join(Bookmark, Bookmark.post_id == Post.id)
+            .options(selectinload(Post.author))
+            .where(Bookmark.user_id == current_user.id)
+            .order_by(desc(Bookmark.created_at))
+            .limit(50)
+        )
+    ).scalars().all()
+    return [await serialize_post(p, current_user, db) for p in rows]
+
+
+@router.post("/posts/{post_id}/bookmark")
+async def toggle_bookmark(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+    if not post:
+        raise HTTPException(404, "Post not found")
+    if not await can_view_post(post, current_user, db):
+        raise HTTPException(404, "Post not found")
+    existing = (
+        await db.execute(select(Bookmark).where(Bookmark.post_id == post_id, Bookmark.user_id == current_user.id))
+    ).scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        bookmarked = False
+    else:
+        db.add(Bookmark(user_id=current_user.id, post_id=post_id))
+        bookmarked = True
+    await db.commit()
+    return {"bookmarked": bookmarked}
+
+
+# --- Mutes & Blocks ---
+@router.post("/users/{username}/mute")
+async def toggle_mute(
+    username: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    target = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(404, "User not found")
+    if target.id == current_user.id:
+        raise HTTPException(400, "Cannot mute yourself")
+    existing = (
+        await db.execute(select(Mute).where(Mute.user_id == current_user.id, Mute.target_id == target.id))
+    ).scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        muted = False
+    else:
+        db.add(Mute(user_id=current_user.id, target_id=target.id))
+        muted = True
+    await db.commit()
+    return {"muted": muted}
+
+
+@router.get("/mutes")
+async def list_mutes(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    rows = (
+        await db.execute(
+            select(User).join(Mute, Mute.target_id == User.id).where(Mute.user_id == current_user.id)
+        )
+    ).scalars().all()
+    return [serialize_user(u) for u in rows]
+
+
+# --- Web Push (Mastodon-compatible /api/v1/push/subscription) ---
+@router.get("/v1/push/subscription")
+async def get_push_subscription(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    sub = (
+        await db.execute(select(PushSubscription).where(PushSubscription.user_id == current_user.id))
+    ).scalars().first()
+    if not sub:
+        raise HTTPException(404, "No push subscription")
+    return serialize_push_subscription(sub)
+
+
+def serialize_push_subscription(sub: PushSubscription) -> dict:
+    return {
+        "id": sub.id,
+        "endpoint": sub.endpoint,
+        "keys": {"p256dh": sub.p256dh, "auth": sub.auth},
+    }
+
+
+@router.post("/v1/push/subscription")
+async def create_push_subscription(
+    req: PushSubscriptionReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not req.endpoint.startswith("https://"):
+        raise HTTPException(400, "Invalid push endpoint")
+    existing = (
+        await db.execute(select(PushSubscription).where(PushSubscription.user_id == current_user.id))
+    ).scalars().first()
+    if existing:
+        existing.endpoint = req.endpoint
+        existing.p256dh = req.p256dh
+        existing.auth = req.auth
+    else:
+        db.add(PushSubscription(user_id=current_user.id, endpoint=req.endpoint, p256dh=req.p256dh, auth=req.auth))
+    await db.commit()
+    sub = (
+        await db.execute(select(PushSubscription).where(PushSubscription.user_id == current_user.id))
+    ).scalars().first()
+    return serialize_push_subscription(sub)
+
+
+@router.put("/v1/push/subscription")
+async def update_push_subscription(
+    req: PushSubscriptionReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await create_push_subscription(req, current_user, db)
+
+
+@router.delete("/v1/push/subscription")
+async def delete_push_subscription(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    subs = (
+        await db.execute(select(PushSubscription).where(PushSubscription.user_id == current_user.id))
+    ).scalars().all()
+    for sub in subs:
+        await db.delete(sub)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/v1/push/public_key")
+async def get_vapid_public_key():
+    from app.push import vapid_public_key
+
+    return {"public_key": vapid_public_key()}

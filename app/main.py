@@ -1,4 +1,5 @@
 import os
+import datetime
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, Request
@@ -9,6 +10,50 @@ from fastapi.templating import Jinja2Templates
 from app import activitypub, api, image_proxy
 from app.config import DOMAIN, FEDIWEB, IMAGE_CACHE_DIR, SITENAME, SITE_DESCRIPTION, UPLOAD_DIR
 from app.database import init_db
+from app.database import async_session
+
+
+async def prune_expired_stories():
+    """Delete expired Stories, fan a Delete(Tombstone) to former followers and
+    remove any orphaned local media files those stories referenced."""
+    from sqlalchemy import select
+    from app.models import Story, User
+
+    async with async_session() as db:
+        now = datetime.datetime.utcnow()
+        expired = (
+            await db.execute(select(Story).where(Story.expires_at <= now))
+        ).scalars().all()
+        for story in expired:
+            author = (
+                await db.execute(select(User).where(User.id == story.author_id))
+            ).scalar_one_or_none()
+            if story.media_url and story.media_url.startswith("/static/uploads/"):
+                path = os.path.join(BASE_DIR, story.media_url.lstrip("/"))
+                try:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                except OSError:
+                    pass
+            # Send Delete(Tombstone) to current followers so peers prune it too.
+            from app.activitypub import deliver_to_followers
+            delete_act = {
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": f"{story.ap_id}#delete-activity",
+                "type": "Delete",
+                "actor": f"{FEDIWEB}/users/{author.username}" if author else "",
+                "to": [f"{FEDIWEB}/users/{author.username}/followers"] if author else [],
+                "object": {
+                    "id": story.ap_id,
+                    "type": "Tombstone",
+                    "deleted": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            }
+            if author:
+                await deliver_to_followers(db, author, delete_act, story)
+            await db.delete(story)
+        if expired:
+            await db.commit()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -17,6 +62,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     sched = AsyncIOScheduler()
     sched.add_job(image_proxy.cleanup_expired_cache, "interval", hours=6, id="cache_cleanup", replace_existing=True)
+    sched.add_job(prune_expired_stories, "interval", minutes=5, id="story_ttl", replace_existing=True)
     sched.start()
     yield
     sched.shutdown(wait=False)

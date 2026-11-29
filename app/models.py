@@ -90,6 +90,24 @@ class Like(Base):
     post = relationship("Post", back_populates="likes")
 
 
+class Bookmark(Base):
+    __tablename__ = "bookmarks"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+    post = relationship("Post")
+
+
+class Mute(Base):
+    __tablename__ = "mutes"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    target_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class Boost(Base):
     __tablename__ = "boosts"
     id = Column(Integer, primary_key=True, index=True)
@@ -99,6 +117,33 @@ class Boost(Base):
     ap_id = Column(String(512), default="")
 
     post = relationship("Post", back_populates="boosts")
+
+
+class Story(Base):
+    """A 24-hour ephemeral status (ActivityPub Note with ephemeral:true + #story tag)."""
+    __tablename__ = "stories"
+    id = Column(Integer, primary_key=True, index=True)
+    author_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    content = Column(Text, default="")
+    media_url = Column(String(512), default="")
+    media_type = Column(String(64), default="image")
+    visibility = Column(String(20), default="followers")  # followers only, never public
+    ap_id = Column(String(512), default="", index=True)
+    ap_actor = Column(String(512), default="")  # remote attributedTo
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+    author = relationship("User")
+
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    endpoint = Column(String(1024), nullable=False)
+    p256dh = Column(String(512), nullable=False)
+    auth = Column(String(512), nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class Notification(Base):
