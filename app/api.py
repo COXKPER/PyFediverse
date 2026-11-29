@@ -646,6 +646,15 @@ async def create_post(
     post_loaded = (
         await db.execute(select(Post).options(selectinload(Post.author)).where(Post.id == post.id))
     ).scalar_one()
+
+    # Federation: push the new post (and any reply) to remote followers / the
+    # remote parent author so it shows up on other servers.
+    try:
+        from app.activitypub import deliver_create
+        await deliver_create(db, current_user, post_loaded)
+    except Exception:
+        pass
+
     return await serialize_post(post_loaded, current_user, db)
 
 
@@ -705,11 +714,12 @@ async def toggle_like(
     existing = (
         await db.execute(select(Like).where(Like.post_id == post_id, Like.user_id == current_user.id))
     ).scalar_one_or_none()
+    like_ap_id = existing.ap_id if existing else f"{FEDIWEB}/users/{current_user.username}/likes/{post_id}"
     if existing:
         await db.delete(existing)
         liked = False
     else:
-        db.add(Like(user_id=current_user.id, post_id=post_id))
+        db.add(Like(user_id=current_user.id, post_id=post_id, ap_id=like_ap_id))
         liked = True
         if post.author_id != current_user.id:
             db.add(Notification(user_id=post.author_id, type="like", from_user_id=current_user.id, post_id=post_id))
@@ -720,6 +730,12 @@ async def toggle_like(
                 url=f"/posts/{post_id}",
             )
     await db.commit()
+    # Federation: tell the post's author / our followers about the Like.
+    try:
+        from app.activitypub import deliver_like
+        await deliver_like(db, current_user, post, unlike=not liked, ap_id=like_ap_id)
+    except Exception:
+        pass
     count = (await db.execute(select(func.count(Like.id)).where(Like.post_id == post_id))).scalar() or 0
     return {"liked": liked, "likes_count": count}
 
@@ -738,11 +754,12 @@ async def toggle_boost(
     existing = (
         await db.execute(select(Boost).where(Boost.post_id == post_id, Boost.user_id == current_user.id))
     ).scalar_one_or_none()
+    boost_ap_id = existing.ap_id if existing else f"{FEDIWEB}/users/{current_user.username}/announces/{post_id}"
     if existing:
         await db.delete(existing)
         boosted = False
     else:
-        db.add(Boost(user_id=current_user.id, post_id=post_id))
+        db.add(Boost(user_id=current_user.id, post_id=post_id, ap_id=boost_ap_id))
         boosted = True
         if post.author_id != current_user.id:
             db.add(Notification(user_id=post.author_id, type="boost", from_user_id=current_user.id, post_id=post_id))
@@ -753,6 +770,12 @@ async def toggle_boost(
                 url=f"/posts/{post_id}",
             )
     await db.commit()
+    # Federation: announce the boost (or Undo) so it shows up on other servers.
+    try:
+        from app.activitypub import deliver_boost
+        await deliver_boost(db, current_user, post, unboost=not boosted, ap_id=boost_ap_id)
+    except Exception:
+        pass
     count = (await db.execute(select(func.count(Boost.id)).where(Boost.post_id == post_id))).scalar() or 0
     return {"boosted": boosted, "boosts_count": count}
 

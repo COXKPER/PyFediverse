@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, func
+from sqlalchemy import or_, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION
@@ -187,6 +187,29 @@ async def deliver_activity(user: User, target_inbox: str, activity: dict) -> boo
         return False
 
 
+async def _remote_inbox(db, remote_user: User) -> str:
+    """Lazily resolve and cache a remote actor's inbox so replies/likes/boosts
+    reach them even if we first saw the actor via an inbound activity."""
+    if remote_user.inbox_url:
+        return remote_user.inbox_url
+    if not remote_user.ap_id:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            headers = {"Accept": AP_CONTENT_TYPE}
+            headers.update(signed_get_headers(instance_signer(), remote_user.ap_id))
+            r = await safe_get(client, remote_user.ap_id, headers=headers)
+            if r.status_code == 200:
+                inbox = r.json().get("inbox") or ""
+                if inbox:
+                    remote_user.inbox_url = inbox
+                    await db.commit()
+                return inbox
+    except Exception:
+        pass
+    return ""
+
+
 async def deliver_to_followers(db, user: User, activity: dict, story=None):
     """Fan an activity out to every accepted follower's inbox."""
     follows = (
@@ -199,9 +222,109 @@ async def deliver_to_followers(db, user: User, activity: dict, story=None):
         follower = (
             await db.execute(select(_U).where(_U.id == f.follower_id))
         ).scalar_one_or_none()
-        if follower is None or not follower.inbox_url:
+        if follower is None or not follower.is_remote:
             continue
-        await deliver_activity(user, follower.inbox_url, activity)
+        inbox = await _remote_inbox(db, follower)
+        if inbox:
+            await deliver_activity(user, inbox, activity)
+
+
+async def deliver_create(db, author: User, post: Post):
+    """Deliver a Create(Note) for a local post to every remote follower's inbox
+    (and to a remote parent author's inbox when this is a reply). This is what
+    makes local posts (and replies) appear on remote servers like Mastodon."""
+    actor_id = f"{FEDIWEB}/users/{author.username}"
+    note = note_json(post, author)
+    create = {
+        "@context": [
+            "https://www.w3.org/ns/activitystreams",
+            "https://w3id.org/security/v1",
+        ],
+        "id": f"{note['id']}/activity",
+        "type": "Create",
+        "actor": actor_id,
+        "published": note["published"],
+        "to": note["to"],
+        "cc": note["cc"],
+        "object": note,
+    }
+    await deliver_to_followers(db, author, create)
+    # If this is a reply to a remote post, notify that author's inbox too.
+    # Walk the whole reply chain so a comment on a comment reaches every remote
+    # participant (deduplicated), not just the immediate parent.
+    if post.in_reply_to_id:
+        seen = {author.id}
+        parent_id = post.in_reply_to_id
+        while parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            parent = (await db.execute(select(Post).where(Post.id == parent_id))).scalar_one_or_none()
+            if not parent:
+                break
+            remote_author = parent.author
+            if remote_author and remote_author.is_remote:
+                inbox = await _remote_inbox(db, remote_author)
+                if inbox:
+                    await deliver_activity(author, inbox, create)
+            parent_id = parent.in_reply_to_id
+
+
+async def deliver_like(db, liker: User, post: Post, unlike: bool = False, ap_id: str = ""):
+    """Send a Like (or Undo(Like)) for a post to the post's author and our
+    followers so remote instances reflect favorites (like -> like). `ap_id`
+    must be the same stable id stored on the Like row so Undo matches."""
+    target_id = post.ap_id or f"{FEDIWEB}/posts/{post.id}"
+    like_id = ap_id or f"{FEDIWEB}/users/{liker.username}/likes/{post.id}"
+    like = {
+        "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+        "id": like_id,
+        "type": "Like",
+        "actor": f"{FEDIWEB}/users/{liker.username}",
+        "object": target_id,
+    }
+    if unlike:
+        like = {
+            "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+            "id": f"{like_id}#undo",
+            "type": "Undo",
+            "actor": f"{FEDIWEB}/users/{liker.username}",
+            "object": like,
+        }
+    await deliver_to_followers(db, liker, like)
+    author = post.author
+    if author and author.is_remote:
+        inbox = await _remote_inbox(db, author)
+        if inbox:
+            await deliver_activity(liker, inbox, like)
+
+
+async def deliver_boost(db, booster: User, post: Post, unboost: bool = False, ap_id: str = ""):
+    """Send an Announce (boost) — or Undo(Announce) — so remote instances show
+    boosts (retweet -> boost). `ap_id` is the stable id stored on the Boost row."""
+    target_id = post.ap_id or f"{FEDIWEB}/posts/{post.id}"
+    announce_id = ap_id or f"{FEDIWEB}/users/{booster.username}/announces/{post.id}"
+    announce = {
+        "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+        "id": announce_id,
+        "type": "Announce",
+        "actor": f"{FEDIWEB}/users/{booster.username}",
+        "object": target_id,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [f"{FEDIWEB}/users/{booster.username}/followers"],
+    }
+    if unboost:
+        announce = {
+            "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+            "id": f"{announce_id}#undo",
+            "type": "Undo",
+            "actor": f"{FEDIWEB}/users/{booster.username}",
+            "object": announce,
+        }
+    await deliver_to_followers(db, booster, announce)
+    author = post.author
+    if author and author.is_remote:
+        inbox = await _remote_inbox(db, author)
+        if inbox:
+            await deliver_activity(booster, inbox, announce)
 
 
 def actor_json(user: User) -> dict:
@@ -548,14 +671,9 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
             raise HTTPException(403, "Domain is defederated")
 
     if act_type == "Follow":
-        # Auto-accept follow and send Accept activity back
-        accept_act = {
-            "@context": "https://www.w3.org/ns/activitystreams",
-            "id": f"{FEDIWEB}/users/{user.username}#accept-{datetime.datetime.utcnow().timestamp()}",
-            "type": "Accept",
-            "actor": f"{FEDIWEB}/users/{user.username}",
-            "object": activity,
-        }
+        # Auto-accept: fetch the remote actor once, remember its inbox (needed
+        # for post fan-out), record the follower row, then reply Accept.
+        remote_inbox = ""
         if actor_uri:
             try:
                 async with httpx.AsyncClient(timeout=10) as client:
@@ -563,12 +681,32 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
                     headers.update(signed_get_headers(instance_signer(), actor_uri))
                     r = await safe_get(client, actor_uri, headers=headers)
                     if r.status_code == 200:
-                        remote_actor = r.json()
-                        inbox = remote_actor.get("inbox")
-                        if inbox:
-                            await deliver_activity(user, inbox, accept_act)
+                        remote_inbox = r.json().get("inbox") or ""
             except Exception:
                 pass
+        remote_user = await _ensure_remote_user(db, actor_uri)
+        if remote_user:
+            if remote_inbox and remote_user.inbox_url != remote_inbox:
+                remote_user.inbox_url = remote_inbox
+            existing_follow = (
+                await db.execute(
+                    select(Follow).where(
+                        Follow.follower_id == remote_user.id, Follow.following_id == user.id
+                    )
+                )
+            ).scalar_one_or_none()
+            if not existing_follow:
+                db.add(Follow(follower_id=remote_user.id, following_id=user.id, accepted=True))
+            await db.commit()
+        accept_act = {
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": f"{FEDIWEB}/users/{user.username}#accept-{datetime.datetime.utcnow().timestamp()}",
+            "type": "Accept",
+            "actor": f"{FEDIWEB}/users/{user.username}",
+            "object": activity,
+        }
+        if remote_inbox:
+            await deliver_activity(user, remote_inbox, accept_act)
         return Response(status_code=202)
 
     if act_type in {"Accept", "Reject"}:
@@ -628,28 +766,16 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
 
     if act_type == "Like":
         obj_id = activity.get("object", "")
-        if isinstance(obj_id, str) and obj_id.startswith(f"{FEDIWEB}/posts/"):
-            try:
-                pid = int(obj_id.rstrip("/").split("/")[-1])
-                post = (await db.execute(select(Post).where(Post.id == pid))).scalar_one_or_none()
-                if post:
-                    db.add(Notification(user_id=user.id, type="like", post_id=post.id))
-                    await db.commit()
-            except ValueError:
-                pass
+        if not isinstance(obj_id, str):
+            obj_id = obj_id.get("id", "") if isinstance(obj_id, dict) else ""
+        await _record_remote_reaction(db, user, actor_uri, obj_id, "like", activity.get("id", ""))
         return Response(status_code=202)
 
     if act_type == "Announce":
         obj_id = activity.get("object", "")
-        if isinstance(obj_id, str) and obj_id.startswith(f"{FEDIWEB}/posts/"):
-            try:
-                pid = int(obj_id.rstrip("/").split("/")[-1])
-                post = (await db.execute(select(Post).where(Post.id == pid))).scalar_one_or_none()
-                if post:
-                    db.add(Notification(user_id=user.id, type="boost", post_id=post.id))
-                    await db.commit()
-            except ValueError:
-                pass
+        if not isinstance(obj_id, str):
+            obj_id = obj_id.get("id", "") if isinstance(obj_id, dict) else ""
+        await _record_remote_reaction(db, user, actor_uri, obj_id, "boost", activity.get("id", ""))
         return Response(status_code=202)
 
     if act_type == "Create":
@@ -666,8 +792,13 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
                 await _ingest_remote_story(db, user, obj, activity)
             except Exception:
                 pass
-            return Response(status_code=202)
-        # Regular note: store as a Post (handled by the normal create path).
+        elif note_type in ("Note", "Article"):
+            # Inbound remote post: store it so it appears on our instance and
+            # counts/follow relationships behave like a real Fediverse server.
+            try:
+                await _ingest_remote_note(db, user, obj, activity)
+            except Exception:
+                pass
         return Response(status_code=202)
 
     if act_type == "Delete":
@@ -750,3 +881,148 @@ async def _ingest_remote_story(db, local_user: User, note: dict, activity: dict)
         story.author_id = remote_user.id
     db.add(story)
     await db.commit()
+
+
+async def _record_remote_reaction(db, local_user: User, actor_uri: str, obj_id: str, kind: str, activity_id: str):
+    """Record a remote Like/Announce against one of our local posts. `local_user`
+    is the user whose inbox received it. `kind` is 'like' or 'boost'."""
+    if not obj_id:
+        return
+    # obj_id may be our local post ap_id (FEDIWEB/posts/N) or a remote note id
+    # (if someone liked a remote note we have imported as a local Post row).
+    post = (
+        await db.execute(
+            select(Post).where(or_(Post.ap_id == obj_id, Post.ap_id == obj_id.rstrip("/")))
+        )
+    ).scalar_one_or_none()
+    if post is None:
+        # allow FEDIWEB/posts/<id> form
+        if obj_id.startswith(f"{FEDIWEB}/posts/"):
+            try:
+                pid = int(obj_id.rstrip("/").split("/")[-1])
+                post = (await db.execute(select(Post).where(Post.id == pid))).scalar_one_or_none()
+            except ValueError:
+                pass
+    if post is None:
+        return
+    # Find or create the remote actor row so counts/notifications reference them.
+    remote_user = await _ensure_remote_user(db, actor_uri)
+
+    if kind == "like":
+        existing = (
+            await db.execute(select(Like).where(Like.ap_id == activity_id))
+        ).scalar_one_or_none()
+        if existing:
+            return
+        if remote_user:
+            dup = (
+                await db.execute(select(Like).where(Like.user_id == remote_user.id, Like.post_id == post.id))
+            ).scalar_one_or_none()
+            if dup:
+                return
+            db.add(Like(user_id=remote_user.id, post_id=post.id, ap_id=activity_id))
+        if post.author_id != local_user.id:
+            db.add(Notification(user_id=post.author_id, type="like", post_id=post.id, from_user_id=local_user.id))
+        await db.commit()
+    elif kind == "boost":
+        existing = (
+            await db.execute(select(Boost).where(Boost.ap_id == activity_id))
+        ).scalar_one_or_none()
+        if existing:
+            return
+        if remote_user:
+            dup = (
+                await db.execute(select(Boost).where(Boost.user_id == remote_user.id, Boost.post_id == post.id))
+            ).scalar_one_or_none()
+            if dup:
+                return
+            db.add(Boost(user_id=remote_user.id, post_id=post.id, ap_id=activity_id))
+        if post.author_id != local_user.id:
+            db.add(Notification(user_id=post.author_id, type="boost", post_id=post.id, from_user_id=local_user.id))
+        await db.commit()
+
+
+async def _ingest_remote_note(db, local_user: User, note: dict, activity: dict):
+    """Store an inbound Create(Note) from a remote actor as a local Post row, so
+    remote posts show up on our instance (federated timeline) and remote users'
+    follows/replies/likes integrate with local ones."""
+    from app.federation import plain_text
+
+    actor_uri = note.get("attributedTo") or activity.get("actor", "")
+    if not actor_uri:
+        return
+    note_id = note.get("id") or ""
+    if not note_id:
+        return
+    exists = (
+        await db.execute(select(Post).where(Post.ap_id == note_id))
+    ).scalar_one_or_none()
+    if exists:
+        return
+
+    remote_user = await _ensure_remote_user(db, actor_uri)
+    author_id = (remote_user or local_user).id
+
+    content = plain_text(note.get("content") or "")
+    if content:
+        content = content[:5000]
+    # map inReplyTo to a local post if we have it
+    in_reply_id = None
+    in_reply = note.get("inReplyTo") or ""
+    if isinstance(in_reply, str) and in_reply:
+        parent = (
+            await db.execute(select(Post).where(Post.ap_id == in_reply.rstrip("/")))
+        ).scalar_one_or_none()
+        if parent:
+            in_reply_id = parent.id
+
+    summary = plain_text(note.get("summary") or "")
+    post = Post(
+        author_id=author_id,
+        content=content,
+        content_warning=summary[:256],
+        visibility="public",
+        category="general",
+        in_reply_to_id=in_reply_id,
+        ap_id=note_id,
+    )
+    db.add(post)
+    await db.commit()
+    await db.refresh(post)
+    # Notify the author of the parent post (if local and the reply is to our user's post)
+    if in_reply_id:
+        parent = (await db.execute(select(Post).where(Post.id == in_reply_id))).scalar_one_or_none()
+        if parent and parent.author_id != author_id:
+            db.add(Notification(user_id=parent.author_id, type="reply", post_id=post.id,
+                                from_user_id=author_id if author_id != local_user.id else local_user.id))
+            await db.commit()
+
+
+async def _ensure_remote_user(db, actor_uri: str) -> User | None:
+    """Return an existing remote User row for actor_uri, or create a minimal one
+    (no key) so we can attribute inbound posts/reactions. Profile view refetches
+    the full actor document on demand."""
+    if not actor_uri:
+        return None
+    existing = (await db.execute(select(User).where(User.ap_id == actor_uri))).scalar_one_or_none()
+    if existing:
+        return existing
+    from urllib.parse import urlparse as _up
+    host = _up(actor_uri).netloc
+    username = actor_uri.rstrip("/").split("/")[-1]
+    handle = f"{username}@{host}"
+    row = User(
+        username=handle,
+        display_name=username,
+        email=handle,
+        password_hash="",
+        is_remote=True,
+        remote_domain=host,
+        ap_id=actor_uri,
+        inbox_url="",
+        outbox_url="",
+        public_key="",
+    )
+    db.add(row)
+    await db.flush()
+    return row
