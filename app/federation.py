@@ -187,6 +187,8 @@ async def resolve_remote_user(db: AsyncSession, acct: str, signer=None) -> User:
         is_remote=True,
         remote_domain=domain,
         ap_id=(actor.get("id") or actor_url)[:512],
+        # Human profile page (distinct from the JSON ap_id).
+        remote_url=(actor.get("url") or "")[:512],
         inbox_url=(actor.get("inbox") or "")[:512],
         outbox_url=(actor.get("outbox") or "")[:512],
         followers_url=(actor.get("followers") or "")[:512],

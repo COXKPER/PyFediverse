@@ -26,6 +26,9 @@ class User(Base):
     public_key = Column(Text, default="")
     private_key = Column(Text, default="")
     ap_id = Column(String(512), default="")  # https://domain/users/username
+    # Human profile page on the remote instance (actor doc's `url`), e.g.
+    # https://remote/@bob — distinct from the JSON ap_id.
+    remote_url = Column(String(512), default="")
     inbox_url = Column(String(512), default="")
     outbox_url = Column(String(512), default="")
     followers_url = Column(String(512), default="")
@@ -51,6 +54,8 @@ class Post(Base):
     # the reply.
     in_reply_to_ap_id = Column(String(512), default="")
     ap_id = Column(String(512), default="", index=True)
+    # Profile pin: pinned posts render first on the author's profile.
+    pinned = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 

@@ -137,6 +137,7 @@ async def _set_setting(db: AsyncSession, key: str, value: str) -> None:
         row.value = value
     else:
         db.add(Setting(key=key, value=value))
+    await db.commit()
 
 
 async def get_appearance(db: AsyncSession) -> dict:
@@ -265,6 +266,7 @@ def serialize_user(
         "is_banned": bool(u.is_banned),
         "is_remote": bool(u.is_remote),
         "email_verified": bool(u.email_verified),
+        "remote_url": u.remote_url or "",
         "domain": u.remote_domain or DOMAIN,
     }
 
@@ -302,6 +304,7 @@ async def serialize_post(p: Post, current_user: User | None, db: AsyncSession) -
         "visibility": p.visibility,
         "category": p.category or "general",
         "in_reply_to_id": p.in_reply_to_id,
+        "pinned": bool(p.pinned),
         "created_at": p.created_at.isoformat() if p.created_at else "",
         "author": {
             "id": author.id,
@@ -367,6 +370,7 @@ async def instance_info(db: AsyncSession = Depends(get_db)):
         "users_count": users,
         "posts_count": posts,
         "appearance": await get_appearance(db),
+        "logo_url": await _get_setting(db, "logo_url", ""),
         "categories": CATEGORIES,
         "email": {
             "ok": EMAIL_OK,
@@ -445,6 +449,38 @@ async def verify_email(payload: dict, db: AsyncSession = Depends(get_db)):
     await db.commit()
     await db.refresh(user)
     return {"ok": True, "user": serialize_user(user), "token": create_token(user.id)}
+
+
+class ChangeEmailReq(BaseModel):
+    password: str
+    email: str
+
+
+@router.post("/auth/me/email")
+async def change_email(
+    req: ChangeEmailReq,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Change the account email. Requires the current password; the new address
+    starts unverified and (when SMTP is on) receives a fresh verification link."""
+    if not current_user.password_hash or not verify_password(req.password, current_user.password_hash):
+        raise HTTPException(403, "Password is incorrect")
+    email = req.email.strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise HTTPException(400, "Enter a valid email address")
+    taken = (await db.execute(select(User).where(User.email == email, User.id != current_user.id))).scalar_one_or_none()
+    if taken:
+        raise HTTPException(409, "That email is already in use")
+    current_user.email = email
+    current_user.email_verified = False
+    await db.commit()
+    if EMAIL_OK:
+        raw = await _issue_email_token(db, email, "verify", EMAIL_TOKEN_TTL_MINUTES, current_user.id)
+        await send_verification_email(email, current_user.username, raw)
+        # The address stays unverified until the emailed link is used.
+    await db.refresh(current_user)
+    return {"ok": True, "email": current_user.email, "verified": current_user.email_verified}
 
 
 @router.post("/auth/resend-verification")
@@ -850,6 +886,18 @@ async def create_post(
                 url=f"/posts/{post.id}",
             )
 
+    # Mention notifications: @name (and @name@domain) in the post text.
+    mentioned = set(re.findall(r"@([a-z0-9_]{2,32})(?:@[\w.\-]+)?", content.lower()))
+    if mentioned:
+        rows = (await db.execute(select(User).where(User.username.in_(mentioned), User.is_remote.is_(False)))).scalars().all()
+        for u in rows:
+            if u.id == current_user.id:
+                continue
+            db.add(Notification(user_id=u.id, type="mention", from_user_id=current_user.id, post_id=post.id))
+            await push_notify(db, u.id, f"@{current_user.username} mentioned you", content[:140], url=f"/posts/{post.id}")
+        if rows:
+            await db.commit()
+
     post_loaded = (
         await db.execute(select(Post).options(selectinload(Post.author)).where(Post.id == post.id))
     ).scalar_one()
@@ -1105,6 +1153,7 @@ async def get_user_profile(
                 user.inbox_url = (actor.get("inbox") or user.inbox_url or "")[:512]
                 user.followers_url = (actor.get("followers") or user.followers_url or "")[:512]
                 user.following_url = (actor.get("following") or user.following_url or "")[:512]
+                user.remote_url = (actor.get("url") or user.remote_url or "")[:512]
                 await db.commit()
             except Exception:
                 # A dead or unreachable actor must still render a profile page.
@@ -1114,12 +1163,40 @@ async def get_user_profile(
         # here) plus their live outbox. Showing only the live outbox made profiles
         # look empty whenever the actor row had no outbox_url — the common case
         # for accounts that followed us first.
+        # Also pull the actor's `featured` collection (Mastodon-style pinned
+        # posts) so matching mirrored posts render first here too.
+        if user.ap_id:
+            try:
+                from app.federation import _get_json
+
+                actor_doc = await _get_json(user.ap_id, signer=current_user)
+                featured_url = (actor_doc or {}).get("featured") if isinstance(actor_doc, dict) else None
+                if isinstance(featured_url, str) and featured_url:
+                    coll = await _get_json(featured_url, signer=current_user)
+                    items = coll.get("orderedItems") if isinstance(coll, dict) else None
+                    if items is None and isinstance(coll, dict) and coll.get("first"):
+                        first = coll["first"]
+                        page_url = first.get("url") if isinstance(first, dict) else first
+                        if isinstance(page_url, str) and page_url:
+                            page = await _get_json(page_url, signer=current_user)
+                            items = page.get("orderedItems") if isinstance(page, dict) else None
+                    if isinstance(items, list):
+                        for item in items:
+                            pid_uri = item.get("id") if isinstance(item, dict) else item
+                            if not isinstance(pid_uri, str) or not pid_uri:
+                                continue
+                            row = (await db.execute(select(Post).where(Post.ap_id == pid_uri))).scalar_one_or_none()
+                            if row:
+                                row.pinned = True
+                        await db.commit()
+            except Exception:
+                pass  # a dead featured collection must not break the profile
         mirror = (
             await db.execute(
                 select(Post)
                 .options(selectinload(Post.author))
                 .where(Post.author_id == user.id, Post.visibility.in_(("public", "unlisted")))
-                .order_by(desc(Post.created_at))
+                .order_by(desc(Post.pinned), desc(Post.created_at))
                 .limit(30)
             )
         ).scalars().all()
@@ -1143,7 +1220,7 @@ async def get_user_profile(
             select(Post)
             .options(selectinload(Post.author))
             .where(Post.author_id == user.id, Post.visibility.in_(allowed_visibility))
-            .order_by(desc(Post.created_at))
+            .order_by(desc(Post.pinned), desc(Post.created_at))
             .limit(30)
         )
     ).scalars().all()
@@ -1167,6 +1244,56 @@ async def get_user_profile(
         "posts": [await serialize_post(p, current_user, db) for p in posts],
         "boosted": boosted,
     }
+
+
+@router.post("/posts/{post_id}/pin")
+async def toggle_pin(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+    if not post:
+        raise HTTPException(404, "Post not found")
+    if post.author_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(403, "You can only pin your own posts")
+    post.pinned = not post.pinned
+    await db.commit()
+    return {"ok": True, "pinned": post.pinned}
+
+
+@router.get("/users/{username}/followers_list")
+async def followers_list(username: str, db: AsyncSession = Depends(get_db)):
+    user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(404, "User not found")
+    rows = (
+        await db.execute(
+            select(User).join(Follow, Follow.follower_id == User.id)
+            .where(Follow.following_id == user.id, Follow.accepted == True)
+            .order_by(desc(Follow.id)).limit(200)
+        )
+    ).scalars().all()
+    return [{"username": u.username, "acct": acct_str(u), "display_name": u.display_name or u.username,
+             "avatar_url": proxy_img_url(u.avatar_url) if u.avatar_url else "/static/default-avatar.svg",
+             "is_remote": bool(u.is_remote)} for u in rows]
+
+
+@router.get("/users/{username}/following_list")
+async def following_list(username: str, db: AsyncSession = Depends(get_db)):
+    user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(404, "User not found")
+    rows = (
+        await db.execute(
+            select(User).join(Follow, Follow.following_id == User.id)
+            .where(Follow.follower_id == user.id, Follow.accepted == True)
+            .order_by(desc(Follow.id)).limit(200)
+        )
+    ).scalars().all()
+    return [{"username": u.username, "acct": acct_str(u), "display_name": u.display_name or u.username,
+             "avatar_url": proxy_img_url(u.avatar_url) if u.avatar_url else "/static/default-avatar.svg",
+             "is_remote": bool(u.is_remote)} for u in rows]
 
 
 @router.post("/users/{username}/follow")
@@ -1481,6 +1608,38 @@ async def algorithm_timeline(
 def _require_admin(user: User):
     if not user.is_admin:
         raise HTTPException(403, "Admin privileges required")
+
+
+@router.post("/admin/logo")
+async def upload_logo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Instance logo, shown next to the site name in the header/sidebar."""
+    _require_admin(current_user)
+    data = await file.read()
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(400, "Only image uploads are supported")
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(413, "Logo too large (max 5MB)")
+    ext = Path(file.filename or "logo.png").suffix.lower()
+    if ext not in IMAGE_EXTS:
+        raise HTTPException(400, "Unsupported logo format")
+    name = f"logo{ext}"
+    path = os.path.join(UPLOAD_DIR, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    url = f"/static/uploads/{name}"
+    await _set_setting(db, "logo_url", url)
+    return {"ok": True, "logo_url": url}
+
+
+@router.delete("/admin/logo")
+async def delete_logo(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    _require_admin(current_user)
+    await _set_setting(db, "logo_url", "")
+    return {"ok": True, "logo_url": ""}
 
 
 @router.get("/appearance")

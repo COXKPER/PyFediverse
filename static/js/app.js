@@ -287,6 +287,7 @@ async function loadInstanceStats() {
       document.getElementById('instanceDescription').textContent = info.description;
     }
     if (Array.isArray(info.categories) && info.categories.length) siteCategories = info.categories;
+    if (info.logo_url) applyInstanceLogo(info.logo_url);
     if (info.email) instanceEmail = info.email;
     if (instanceEmail.magic_link) document.getElementById('magicLinkBox')?.classList.remove('hidden');
     if (info.appearance) applyAppearance(info.appearance);
@@ -632,8 +633,9 @@ function updateAuthUI() {
   const profileAvatar = document.getElementById('mobileProfileAvatar');
   const verifyBanner = document.getElementById('verifyBanner');
   if (verifyBanner) {
-    const show = !!currentUser && instanceEmail.ok && !currentUser.email_verified;
+    const show = !!currentUser && instanceEmail.ok && currentUser.email_verified === false;
     verifyBanner.classList.toggle('hidden', !show);
+    verifyBanner.classList.toggle('flex', show);
   }
 
   if (currentUser) {
@@ -711,7 +713,7 @@ async function navTo(view) {
     renderFeedTitle();
     await loadFeed(true);
   } else if (view === 'home') {
-    titleEl.innerHTML = '<i class="fa-solid fa-house mr-2 text-brand-500"></i>Home Feed';
+    titleEl.innerHTML = '<i class="fa-solid fa-house mr-2 text-brand-500"></i>Following';
     await loadFeed(true);
   } else if (view === 'notifications') {
     titleEl.innerHTML = '<i class="fa-solid fa-bell mr-2 text-brand-500"></i>Notifications';
@@ -1048,6 +1050,7 @@ function postMenuHtml(p) {
     <button onclick="togglePostMenu(${p.id})" class="post-menu-trigger w-8 h-8 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-900 text-neutral-500" aria-label="More actions"><i class="fa-solid fa-ellipsis"></i></button>
     <div id="postMenu-${p.id}" class="post-menu hidden absolute right-0 top-9 z-20 w-44 bg-[#ffffff] dark:bg-[#1c1c1c] rounded-xl border border-neutral-200 dark:border-neutral-700 shadow-xl text-sm py-1">
       <button onclick="copyPostLink(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-link w-4 text-brand-500"></i>Copy Link</button>
+${isOwner || (currentUser && currentUser.is_admin) ? `<button onclick="togglePin(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-thumbtack w-4 ${p.pinned ? 'text-brand-500' : 'text-neutral-400'}"></i>${p.pinned ? 'Unpin from profile' : 'Pin to profile'}</button>` : ''}
       ${p.ap_id ? `<a href="${escapeHtml(p.ap_id)}" target="_blank" rel="noopener" class="w-full block text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-arrow-up-right-from-square w-4 text-neutral-400"></i>View Original</a>` : ''}
       ${!isOwner ? `<button onclick="toggleMute('${jsStr(p.author.username)}',${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2"><i class="fa-solid fa-user-slash w-4 text-amber-500"></i>Mute @${escapeHtml(p.author.username)}</button>` : ''}
       ${isOwner ? `<button onclick="deletePost(${p.id})" class="w-full text-left px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 text-rose-500"><i class="fa-regular fa-trash-can w-4"></i>Delete</button>` : ''}
@@ -1087,6 +1090,9 @@ function renderPostCard(p) {
   const replyHint = p.in_reply_to_id
     ? `<span class="text-[10px] text-neutral-400"><i class="fa-solid fa-reply mr-1"></i>reply</span>`
     : '';
+  const pinHint = p.pinned
+    ? `<span class="text-[10px] text-brand-500 font-semibold" title="Pinned to profile"><i class="fa-solid fa-thumbtack mr-1"></i>pinned</span>`
+    : '';
   const mediaHtml = mediaGridHtml(p.media);
   const linkHtml = linkPreviewHtml(p.content);
   const bodyHtml = cwHtml ? '' : escapeHtml(p.content);
@@ -1100,6 +1106,7 @@ function renderPostCard(p) {
             <div class="flex items-center gap-2 min-w-0 cursor-pointer" onclick="openProfile('${jsStr(p.author.username)}')">
               <span class="font-bold text-sm truncate hover:underline">${escapeHtml(p.author.display_name)}</span>
               <span class="text-xs text-neutral-500 truncate">@${escapeHtml(p.author.acct)}</span>
+              ${pinHint}
               ${replyHint}
             </div>
             <div class="flex items-center gap-1 shrink-0">
@@ -1477,8 +1484,8 @@ async function openProfile(username) {
           </div>
           ${u.bio ? `<p class="mt-3 text-sm text-neutral-600 dark:text-neutral-300">${escapeHtml(u.bio)}</p>` : ''}
           <div class="mt-4 flex gap-5 text-xs text-neutral-500">
-            <span><strong class="text-neutral-900 dark:text-white">${u.followers_count}</strong> Followers</span>
-            <span><strong class="text-neutral-900 dark:text-white">${u.following_count}</strong> Following</span>
+            <button onclick="openFollowList('${jsStr(u.username)}','followers')" class="hover:text-brand-500 transition" title="View followers"><strong class="text-neutral-900 dark:text-white">${u.followers_count}</strong> Followers</button>
+            <button onclick="openFollowList('${jsStr(u.username)}','following')" class="hover:text-brand-500 transition" title="View following"><strong class="text-neutral-900 dark:text-white">${u.following_count}</strong> Following</button>
             <span><strong class="text-neutral-900 dark:text-white">${data.posts.length}</strong> Posts</span>
           </div>
         </div>
@@ -1502,7 +1509,7 @@ async function openProfile(username) {
       if (remote.length) {
         html += `<div class="flex items-center justify-between px-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
             <span><i class="fa-solid fa-earth-americas mr-1 text-brand-500"></i>Latest from ${escapeHtml(u.domain)}</span>
-            <a href="${escapeHtml(u.ap_id || '#')}" target="_blank" rel="noopener" class="normal-case text-brand-500 hover:underline">Open original</a>
+            <a href="${escapeHtml(u.remote_url || u.ap_id || '#')}" target="_blank" rel="noopener" class="normal-case text-brand-500 hover:underline">Open original</a>
           </div>`;
         html += remote.map(r => renderRemotePost(r, u)).join('');
       } else if (!data.posts.length) {
@@ -1734,7 +1741,7 @@ async function loadNotifications() {
       parseTwemoji(container);
       return;
     }
-    const icons = { like: '❤️ liked your post', boost: '🔁 boosted your post', reply: '💬 replied to your post', follow: '👤 followed you' };
+    const icons = { like: '❤️ liked your post', boost: '🔁 boosted your post', reply: '💬 replied to your post', follow: '👤 followed you', mention: '📣 mentioned you' };
     container.innerHTML = notifs.map(n => `
       <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3">
         <div class="flex items-center gap-3">
@@ -1891,11 +1898,112 @@ async function completeMagicSignup() {
     errEl.classList.remove('hidden');
   }
 }
+async function togglePin(postId) {
+  togglePostMenu(postId);
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/pin`, { method: 'POST' });
+    showToast(res.pinned ? 'Pinned to profile 📌' : 'Unpinned');
+    refreshCurrentView();
+  } catch (e) { showToast(e.message, 'error'); }
+}
+async function adminUploadLogo(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const res = await apiFetch('/api/admin/logo', { method: 'POST', body: fd });
+    showToast('Logo updated 🖼️');
+    loadInstanceStats();
+    loadAdminPanel();
+  } catch (e) { showToast(e.message, 'error'); }
+}
+async function adminDeleteLogo() {
+  try {
+    await apiFetch('/api/admin/logo', { method: 'DELETE' });
+    showToast('Logo removed');
+    loadInstanceStats();
+    loadAdminPanel();
+  } catch (e) { showToast(e.message, 'error'); }
+}
+// Swap the globe icon for the admin-uploaded instance logo in both headers.
+function applyInstanceLogo(url) {
+  if (!url) return;
+  document.querySelectorAll('a .fa-globe').forEach(icon => {
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = 'Logo';
+    img.className = icon.className.replace('fa-globe', '') + ' object-contain';
+    img.style.maxHeight = '1.6em';
+    icon.replaceWith(img);
+  });
+}
+
+// --- Followers / Following list view ---
+async function openFollowList(username, kind) {
+  currentView = 'followlist';
+  const title = kind === 'followers' ? 'Followers' : 'Following';
+  document.getElementById('viewTitle').innerHTML = `<i class="fa-solid fa-users mr-2 text-brand-500"></i>@${escapeHtml(username)} · ${title}`;
+  const container = document.getElementById('mainContent');
+  container.innerHTML = `<div class="text-center py-10 text-slate-400">Loading…</div>`;
+  try {
+    const users = await apiFetch(`/api/users/${encodeURIComponent(username)}/${kind}_list`);
+    container.innerHTML = users.length
+      ? `<div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 divide-y divide-neutral-200 dark:divide-neutral-800">` +
+        users.map(u => `
+          <div class="flex items-center justify-between gap-3 p-4">
+            <div class="flex items-center gap-3 min-w-0 cursor-pointer" onclick="openProfile('${jsStr(u.username)}')">
+              ${avatarImgHtml(u.display_name, u.avatar_url, 'w-10 h-10')}
+              <div class="min-w-0">
+                <div class="font-bold text-sm truncate">${escapeHtml(u.display_name)}</div>
+                <div class="text-xs text-neutral-500 truncate">@${escapeHtml(u.acct)}${u.is_remote ? ' <span class="text-[10px] px-1 rounded bg-brand-500/15 text-brand-500">remote</span>' : ''}</div>
+              </div>
+            </div>
+          </div>`).join('') + `</div>`
+      : `<div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-8 text-center text-slate-400">Nobody here yet.</div>`;
+    parseTwemoji(container);
+  } catch (e) {
+    container.innerHTML = `<div class="p-6 text-center text-rose-500">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+// --- Change email ---
+async function submitChangeEmail() {
+  const errEl = document.getElementById('changeEmailError');
+  errEl.classList.add('hidden');
+  try {
+    const res = await apiFetch('/api/auth/me/email', {
+      method: 'POST',
+      body: JSON.stringify({
+        password: document.getElementById('changeEmailPassword').value,
+        email: document.getElementById('changeEmailValue').value.trim(),
+      }),
+    });
+    closeChangeEmailModal();
+    if (currentUser) { currentUser.email = res.email; currentUser.email_verified = res.verified; }
+    updateAuthUI();
+    showToast(res.verified ? 'Email updated & verified ✅' : 'Email updated — check your inbox to verify 📧');
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.classList.remove('hidden');
+  }
+}
+function openChangeEmailModal() {
+  document.getElementById('changeEmailValue').value = currentUser?.email || '';
+  document.getElementById('changeEmailPassword').value = '';
+  document.getElementById('changeEmailError').classList.add('hidden');
+  document.getElementById('changeEmailModal').classList.remove('hidden');
+}
+function closeChangeEmailModal() {
+  document.getElementById('changeEmailModal').classList.add('hidden');
+}
+
 async function resendVerification() {
   try {
     const res = await apiFetch('/api/auth/resend-verification', { method: 'POST' });
     showToast(res.already_verified ? 'Already verified ✅' : 'Verification email sent 📧');
     if (res.already_verified && currentUser) { currentUser.email_verified = true; updateAuthUI(); }
+    else if (currentUser) showToast('Verification email sent 📧');
   } catch (e) { showToast(e.message, 'error'); }
 }
 // Shared tail of every successful login path.
@@ -2408,6 +2516,17 @@ async function loadAdminPanel() {
             <button onclick="adminDefederate()" class="px-3 py-1.5 rounded-xl bg-rose-500 text-white text-xs font-semibold">Defederate</button>
           </div>
           ${defedHtml}
+        </div>
+        <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 space-y-3">
+          <h2 class="font-bold text-sm"><i class="fa-solid fa-image mr-1.5 text-brand-500"></i>Instance Logo</h2>
+          <div class="flex items-center gap-3">
+            <img id="adminLogoPreview" src="${escapeHtml(data.logo_url || '')}" class="w-10 h-10 rounded-xl object-contain border border-neutral-200 dark:border-neutral-800 ${data.logo_url ? '' : 'hidden'}" alt="Current logo" />
+            <label class="flex-1 cursor-pointer px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-center">
+              <i class="fa-solid fa-upload mr-1"></i>Upload logo
+              <input id="adminLogoFile" type="file" accept="image/*" class="hidden" onchange="adminUploadLogo(this)" />
+            </label>
+            ${data.logo_url ? `<button onclick="adminDeleteLogo()" class="px-3 py-2 rounded-xl text-rose-500 hover:bg-rose-500/10 text-xs">Remove</button>` : ''}
+          </div>
         </div>
         <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 space-y-3">
           <h2 class="font-bold text-sm"><i class="fa-solid fa-palette mr-1.5 text-brand-500"></i>Site Colours</h2>
