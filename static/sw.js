@@ -1,13 +1,13 @@
 // PyFediverse service worker — version-bumped caching for static assets, media and feeds.
 // Bump CACHE_VERSION to invalidate everything; open tabs then refresh themselves.
-const CACHE_VERSION = 'pyfed-v6';
+const CACHE_VERSION = 'pyfed-v7';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const MEDIA_CACHE = `${CACHE_VERSION}-media`;
 const FEED_CACHE = `${CACHE_VERSION}-feed`;
 
 const PRECACHE = [
 '/',
-'/static/js/app.js?v=20260739',
+'/static/js/app.js?v=20261129b',
 '/static/default-avatar.svg',
 ];
 

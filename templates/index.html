@@ -207,8 +207,9 @@
           </div>
           <span class="text-neutral-400 hidden sm:inline" id="feedHint"></span>
         </div>
-        <!-- Horizontal scrollable category bar with right-edge fade + scroll buttons -->
+        <!-- Horizontal scrollable category bar with edge fade masks + scroll buttons -->
         <div class="cat-bar-wrap relative">
+          <div class="pointer-events-none absolute inset-y-0 left-0 w-8 z-[5] bg-gradient-to-r from-neutral-100 dark:from-neutral-900 to-transparent"></div>
           <button onclick="scrollCategories(-1)" class="cat-scroll-btn absolute left-0 top-1/2 -translate-y-1/2 z-10 w-6 h-6 rounded-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-sm flex items-center justify-center text-xs text-neutral-500 hover:text-brand-500" aria-label="Scroll categories left">
             <i class="fa-solid fa-chevron-left"></i>
           </button>
@@ -216,7 +217,7 @@
           <button onclick="scrollCategories(1)" class="cat-scroll-btn absolute right-0 top-1/2 -translate-y-1/2 z-10 w-6 h-6 rounded-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-sm flex items-center justify-center text-xs text-neutral-500 hover:text-brand-500" aria-label="Scroll categories right">
             <i class="fa-solid fa-chevron-right"></i>
           </button>
-          <div class="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-r from-transparent to-neutral-100 dark:to-neutral-900 rounded-r-2xl"></div>
+          <div class="pointer-events-none absolute inset-y-0 right-0 w-8 z-[5] bg-gradient-to-l from-neutral-100 dark:from-neutral-900 to-transparent"></div>
         </div>
       </div>
 
@@ -687,9 +688,9 @@
   </nav>
 
   <!-- Toast -->
-  <div id="toast" class="hidden fixed bottom-24 lg:bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-black text-sm font-medium shadow-lg"></div>
+  <div id="toast" class="hidden fixed bottom-24 lg:bottom-5 right-5 z-50 max-w-xs px-4 py-2.5 rounded-xl text-neutral-100 text-sm font-medium shadow-lg"></div>
 
-  <script src="/static/js/app.js?v=20261129"></script>
+  <script src="/static/js/app.js?v=20261129b"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));

@@ -94,12 +94,17 @@ function visibilityBadgeHtml(visibility) {
   return `<span class="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide ${v.cls}" title="${v.label}"><i class="fa-solid ${v.icon}"></i>${v.label}</span>`;
 }
 
-function showToast(msg) {
+// Dark toast. Optional `type` adds an error style (red border) matching the
+// theme instead of a bright white box.
+function showToast(msg, type = 'info') {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.remove('hidden');
+  t.classList.toggle('bg-neutral-900 dark:bg-neutral-800 text-neutral-100', type !== 'error');
+  t.classList.toggle('bg-neutral-900 text-neutral-100 border border-red-500/40', type === 'error');
   parseTwemoji(t);
-  setTimeout(() => t.classList.add('hidden'), 2800);
+  clearTimeout(t._hideTimer);
+  t._hideTimer = setTimeout(() => t.classList.add('hidden'), 2800);
 }
 
 async function apiFetch(url, options = {}) {
@@ -677,7 +682,7 @@ async function navTo(view) {
   }
 
   if (view === 'public') {
-    titleEl.innerHTML = '<i class="fa-solid fa-earth-americas mr-2 text-brand-500"></i>Public Timeline';
+    renderFeedTitle();
     await loadFeed(true);
   } else if (view === 'home') {
     titleEl.innerHTML = '<i class="fa-solid fa-house mr-2 text-brand-500"></i>Home Feed';
@@ -766,6 +771,13 @@ function renderReplyFilter() {
 }
 
 // Local vs Federated timeline scope
+function renderFeedTitle() {
+  const titleEl = document.getElementById('viewTitle');
+  if (!titleEl) return;
+  const label = feedState.scope === 'federated' ? 'Federated Timeline' : 'Local Timeline';
+  titleEl.innerHTML = `<i class="fa-solid fa-earth-americas mr-2 text-brand-500"></i>${label}`;
+}
+
 function renderFeedScope() {
   document.querySelectorAll('.feed-scope-btn').forEach(btn => {
     const active = btn.dataset.feedScope === feedState.scope;
@@ -779,6 +791,7 @@ function setFeedScope(scope) {
   if (feedState.scope === scope) return;
   feedState.scope = scope;
   renderFeedScope();
+  if (feedState.view === 'public') renderFeedTitle();
   loadFeed(true);
 }
 
@@ -887,6 +900,9 @@ async function loadFeed(reset = false) {
 function renderFeedSentinel() {
   const container = document.getElementById('mainContent');
   if (!container) return;
+  // When the list rendered zero posts, the empty-state card already speaks for
+  // itself; skip the "all caught up" footer so the two don't duplicate.
+  const hasPosts = !!container.querySelector('article[id^="post-"]');
   let sentinel = document.getElementById('feedSentinel');
   if (!sentinel) {
     sentinel = document.createElement('div');
@@ -894,7 +910,7 @@ function renderFeedSentinel() {
     sentinel.className = 'py-6 text-center text-xs text-slate-400';
     container.appendChild(sentinel);
   }
-  sentinel.textContent = feedState.done ? 'You are all caught up 🌿' : '';
+  sentinel.textContent = feedState.done && hasPosts ? 'You are all caught up 🌿' : '';
 }
 
 function initInfiniteScroll() {
@@ -1656,7 +1672,7 @@ async function importRemote(acct) {
     showToast('Added @' + acct);
     await openProfile(user.username);
   } catch (e) {
-    showToast(e.message);
+    showToast(e.message, /reject|authorized|signed/i.test(e.message) ? 'error' : 'info');
   }
 }
 

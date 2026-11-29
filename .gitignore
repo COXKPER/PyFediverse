@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .env
 *.db
+instance_signing/
 static/cache/
 static/uploads/
 venv/

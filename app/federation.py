@@ -8,6 +8,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.activitypub import instance_signer, signed_get_headers, user_signer
 from app.config import DOMAIN, FEDIWEB
 from app.models import BlockedDomain, User
 from app.netguard import BlockedURL, safe_get
@@ -71,7 +72,11 @@ async def webfinger_actor(acct: str) -> str:
     url = f"https://{domain}/.well-known/webfinger?resource=acct:{quote(username)}@{quote(domain)}"
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await safe_get(client, url, headers={"Accept": "application/jrd+json, application/json"})
+            headers = {"Accept": "application/jrd+json, application/json"}
+            # WebFinger often sits behind the same authorized-fetch gate; sign with
+            # the instance actor so locked-down servers can still resolve us.
+            headers.update(signed_get_headers(instance_signer(), url))
+            resp = await safe_get(client, url, headers=headers)
     except (httpx.HTTPError, BlockedURL) as exc:
         raise FederationError(f"Could not reach {domain}") from exc
     if resp.status_code != 200:
@@ -88,21 +93,34 @@ async def webfinger_actor(acct: str) -> str:
     raise FederationError(f"{acct} is not an ActivityPub account")
 
 
-async def fetch_actor(actor_url: str, signer=None) -> dict:
-    """Fetch an actor document. `signer` is an optional local User whose key signs the request,
-    needed by instances that enforce authorized fetch."""
+async def _ap_get(client, url: str, signer: dict | None) -> "httpx.Response":
+    """Signed ActivityPub GET. `signer` is the local key to sign with; falls back
+    to the instance actor so anonymous fetches still carry a valid signature."""
     headers = {"Accept": AP_ACCEPT}
+    if signer is None:
+        signer = instance_signer()
+    headers.update(signed_get_headers(signer, url))
+    return await safe_get(client, url, headers=headers)
+
+
+def _signer_for(user) -> dict | None:
+    """A local user's signing identity, or the instance actor when anonymous."""
+    return user_signer(user) or instance_signer()
+
+
+async def fetch_actor(actor_url: str, signer=None) -> dict:
+    """Fetch an actor document with a valid HTTP Signature (authorized fetch)."""
+    identity = _signer_for(signer)
+    headers = {"Accept": AP_ACCEPT}
+    headers.update(signed_get_headers(identity, actor_url))
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await safe_get(client, actor_url, headers=headers)
-            if resp.status_code in (401, 403) and signer is not None:
-                resp = await _signed_get(client, actor_url, signer)
     except (httpx.HTTPError, BlockedURL) as exc:
         raise FederationError("Could not fetch that account") from exc
     if resp.status_code in (401, 403):
-        raise FederationError(
-            "That server requires signed fetches. Sign in and try again."
-        )
+        # The remote server rejected *our signature*, not the requester's login.
+        raise FederationError("Remote server rejected the signed fetch or requires authorized access")
     if resp.status_code != 200:
         raise FederationError(f"Account lookup failed (HTTP {resp.status_code})")
     try:
@@ -114,18 +132,9 @@ async def fetch_actor(actor_url: str, signer=None) -> dict:
     return data
 
 
-async def _signed_get(client, url: str, signer) -> "httpx.Response":
-    """GET with an HTTP Signature from a local account (authorized-fetch support)."""
-    from app.activitypub import sign_headers
-
-    if not signer or not signer.private_key:
-        return await safe_get(client, url, headers={"Accept": AP_ACCEPT})
-    body = b""
-    key_id = f"{FEDIWEB}/users/{signer.username}#main-key"
-    headers = sign_headers(signer.private_key, key_id, "GET", url, body)
-    headers.pop("Digest", None)
-    headers.pop("Content-Type", None)
-    return await safe_get(client, url, headers=headers)
+async def _signed_get(client, url: str, signer=None) -> "httpx.Response":
+    """Signed GET for outbox/other AP resources (back-compat API)."""
+    return await _ap_get(client, url, _signer_for(signer))
 
 
 def _actor_image(actor: dict, key: str) -> str:
@@ -238,11 +247,12 @@ async def fetch_remote_outbox(actor_outbox: str, limit: int = 20, signer=None) -
 
 
 async def _get_json(url: str, signer=None):
+    identity = _signer_for(signer)
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await safe_get(client, url, headers={"Accept": AP_ACCEPT})
-            if resp.status_code in (401, 403) and signer is not None:
-                resp = await _signed_get(client, url, signer)
+            headers = {"Accept": AP_ACCEPT}
+            headers.update(signed_get_headers(identity, url))
+            resp = await safe_get(client, url, headers=headers)
     except (httpx.HTTPError, BlockedURL):
         return None
     if resp.status_code != 200:

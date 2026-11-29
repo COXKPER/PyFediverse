@@ -3,6 +3,7 @@ import base64
 import datetime
 import hashlib
 import json
+import os
 from urllib.parse import urlparse
 
 import httpx
@@ -41,31 +42,126 @@ def generate_rsa_keypair() -> tuple[str, str]:
     return pub_pem, priv_pem
 
 
-def sign_headers(private_key_pem: str, key_id: str, method: str, target_url: str, body: bytes) -> dict[str, str]:
+# --- Instance actor (used to sign anonymous / unauthenticated fetches) ---
+INSTANCE_USERNAME = "actor"
+
+
+def instance_actor_uri() -> str:
+    return f"{FEDIWEB}/actor"
+
+
+def instance_actor_key_id() -> str:
+    return f"{FEDIWEB}/actor#main-key"
+
+
+def instance_actor_json(pub_pem: str) -> dict:
+    base = instance_actor_uri()
+    return {
+        "@context": AP_CONTEXT,
+        "id": base,
+        "type": "Service",
+        "preferredUsername": INSTANCE_USERNAME,
+        "name": SITENAME,
+        "inbox": f"{base}/inbox",
+        "outbox": f"{base}/outbox",
+        "url": f"{FEDIWEB}/@{INSTANCE_USERNAME}",
+        "publicKey": {
+            "id": instance_actor_key_id(),
+            "owner": base,
+            "publicKeyPem": pub_pem,
+        },
+    }
+
+
+def _load_instance_keys() -> tuple[str, str]:
+    """Instance signing keys, generated once and persisted under the FEDIWEB host so
+    rotation happens only when the domain changes. Falls back to a throwaway pair
+    (e.g. ephemeral test DBs) so the signer always has a local key."""
+    key_path = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "instance_signing", f"actor_{DOMAIN}.keys"
+    )
+    try:
+        os.makedirs(os.path.dirname(key_path), exist_ok=True)
+        if os.path.exists(key_path):
+            with open(key_path) as fh:
+                priv_pem = fh.read().strip()
+            pub_pem = serialization.load_pem_private_key(priv_pem.encode(), password=None).public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ).decode()
+            return pub_pem, priv_pem
+    except Exception:
+        pass  # fell through to fresh generation
+    pub_pem, priv_pem = generate_rsa_keypair()
+    try:
+        os.makedirs(os.path.dirname(key_path), exist_ok=True)
+        with open(key_path, "w") as fh:
+            fh.write(priv_pem)
+    except OSError:
+        pass
+    return pub_pem, priv_pem
+
+
+_INSTANCE_PUB, _INSTANCE_PRIV = _load_instance_keys()
+
+
+def instance_signer() -> dict:
+    """{key_id, private_key_pem} for signing anonymous federation fetches."""
+    return {"key_id": instance_actor_key_id(), "private_key_pem": _INSTANCE_PRIV}
+
+
+def user_signer(user: User) -> dict | None:
+    """{key_id, private_key_pem} for a local user, or None without a key."""
+    if not user or not user.private_key:
+        return None
+    return {"key_id": f"{FEDIWEB}/users/{user.username}#main-key", "private_key_pem": user.private_key}
+
+
+def signed_get_headers(signer: dict, url: str) -> dict[str, str]:
+    """Head/Date/Signature headers for a signed GET (authorized fetch)."""
+    return sign_request(
+        signer["private_key_pem"], signer["key_id"], "GET", url, body=b"", include_digest=False
+    )
+
+
+def sign_request(private_key_pem: str, key_id: str, method: str, target_url: str, body: bytes = b"", include_digest: bool = True) -> dict[str, str]:
+    """Build an HTTP Signature (RSA-SHA256) header set for an outbound request.
+
+    The signature covers `(request-target) host date` (plus `digest` for bodies).
+    Used by both POST delivery and signed GET (authorized fetch).
+    """
     parsed = urlparse(target_url)
     host = parsed.netloc
     path = parsed.path or "/"
     if parsed.query:
         path += f"?{parsed.query}"
-    date_str = datetime.datetime.utcnow().strftime("%a, %d %b %Y %H:%M:%S GMT")
-    digest = "SHA-256=" + base64.b64encode(hashlib.sha256(body).digest()).decode("utf-8")
-    signing_str = f"(request-target): {method.lower()} {path}\nhost: {host}\ndate: {date_str}\ndigest: {digest}"
+    date_str = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    signed_headers = ["(request-target)", "host", "date"]
+    digest = ""
+    if include_digest:
+        digest = "SHA-256=" + base64.b64encode(hashlib.sha256(body).digest()).decode("utf-8")
+        signed_headers.append("digest")
+    signing_str = "\n".join(f"{h}: {v}" for h, v in [
+        ("(request-target)", f"{method.lower()} {path}"),
+        ("host", host),
+        ("date", date_str),
+        *((["digest", digest] if digest else [])),
+    ])
 
     priv = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
     sig = priv.sign(signing_str.encode("utf-8"), padding.PKCS1v15(), hashes.SHA256())
     sig_b64 = base64.b64encode(sig).decode("utf-8")
     sig_header = (
         f'keyId="{key_id}",algorithm="rsa-sha256",'
-        f'headers="(request-target) host date digest",signature="{sig_b64}"'
+        f'headers="{" ".join(signed_headers)}",signature="{sig_b64}"'
     )
-    return {
+    headers = {
         "Host": host,
         "Date": date_str,
-        "Digest": digest,
         "Signature": sig_header,
-        "Content-Type": AP_CONTENT_TYPE,
-        "Accept": AP_CONTENT_TYPE,
     }
+    if digest:
+        headers["Digest"] = digest
+    return headers
 
 
 async def deliver_activity(user: User, target_inbox: str, activity: dict):
@@ -73,7 +169,9 @@ async def deliver_activity(user: User, target_inbox: str, activity: dict):
         return
     body = json.dumps(activity).encode("utf-8")
     key_id = f"{FEDIWEB}/users/{user.username}#main-key"
-    headers = sign_headers(user.private_key, key_id, "POST", target_inbox, body)
+    headers = sign_request(user.private_key, key_id, "POST", target_inbox, body)
+    headers["Content-Type"] = AP_CONTENT_TYPE
+    headers["Accept"] = AP_CONTENT_TYPE
     try:
         await ensure_public_url(target_inbox)
         async with httpx.AsyncClient(timeout=10) as client:
@@ -249,6 +347,13 @@ async def nodeinfo_20(db: AsyncSession = Depends(get_db)):
     }
 
 
+@router.get("/actor")
+async def get_instance_actor(db: AsyncSession = Depends(get_db)):
+    """Instance-level actor, used to sign anonymous / unauthenticated federation
+    fetches so servers with Authorized Fetch enabled accept our requests."""
+    return JSONResponse(content=instance_actor_json(_INSTANCE_PUB), media_type=AP_CONTENT_TYPE)
+
+
 @router.get("/users/{username}")
 async def get_actor(username: str, request: Request, db: AsyncSession = Depends(get_db)):
     user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
@@ -358,7 +463,9 @@ async def post_inbox(username: str, request: Request, db: AsyncSession = Depends
         if actor_uri:
             try:
                 async with httpx.AsyncClient(timeout=10) as client:
-                    r = await safe_get(client, actor_uri, headers={"Accept": AP_CONTENT_TYPE})
+                    headers = {"Accept": AP_CONTENT_TYPE}
+                    headers.update(signed_get_headers(instance_signer(), actor_uri))
+                    r = await safe_get(client, actor_uri, headers=headers)
                     if r.status_code == 200:
                         remote_actor = r.json()
                         inbox = remote_actor.get("inbox")

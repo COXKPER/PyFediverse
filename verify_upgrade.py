@@ -110,6 +110,15 @@ def main() -> int:
         assert "Search by name, keyword, or full" in js, "clean unified search copy"
         assert "fediHandleInput" not in js.split("resolveFediHandle")[0], "no standalone federation input"
 
+        # UI polish pass: dark toast, dynamic scope title, empty-state footer, arrow masks.
+        assert 'id="toast"' in html and "type === 'error'" in js, "error-aware toast"
+        assert "Local Timeline" in js and "Federated Timeline" in js, "dynamic scope title"
+        assert "renderFeedTitle" in js, "feed title helper"
+        assert "You are all caught up" in js, "caught-up footer retained"
+        assert "hasPosts" in js, "sentinel gated by hasPosts"
+        assert "from-neutral-100 dark:from-neutral-900" in html, "category arrow fade masks"
+        assert "/actor" in (ROOT / "app" / "activitypub.py").read_text(), "instance actor endpoint"
+
     print("OK scope/bookmarks/mutes/stories/soft-DM replies/push-CRUD + frontend wiring")
     return 0
 
