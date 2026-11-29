@@ -1,14 +1,14 @@
 // PyFediverse service worker — version-bumped caching for static assets, media and feeds.
 // Bump CACHE_VERSION to invalidate everything; open tabs then refresh themselves.
-const CACHE_VERSION = 'pyfed-v4';
+const CACHE_VERSION = 'pyfed-v5';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const MEDIA_CACHE = `${CACHE_VERSION}-media`;
 const FEED_CACHE = `${CACHE_VERSION}-feed`;
 
 const PRECACHE = [
-  '/',
-  '/static/js/app.js',
-  '/static/default-avatar.svg',
+'/',
+'/static/js/app.js?v=20260739',
+'/static/default-avatar.svg',
 ];
 
 self.addEventListener('install', event => {
@@ -45,7 +45,10 @@ self.addEventListener('fetch', event => {
   // Range requests (video scrubbing) must hit the network; a cached 206 is unusable.
   if (request.headers.has('range')) return;
 
-  const isStatic = url.pathname.startsWith('/static/');
+const isStatic = url.pathname.startsWith('/static/');
+// JavaScript must stay network-first: a stale cached app.js against a newer
+// index.html is how "setFeedScope is not defined" style breakages happen.
+const isScript = url.pathname.startsWith('/static/js/');
   const isMedia = url.pathname.startsWith('/static/uploads/') ||
     url.pathname.startsWith('/proxy/image') ||
     /\.(png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|ogg)$/i.test(url.pathname);
@@ -55,10 +58,10 @@ self.addEventListener('fetch', event => {
     event.respondWith(cacheFirst(request, MEDIA_CACHE));
     return;
   }
-  if (isStatic) {
-    event.respondWith(cacheFirst(request, STATIC_CACHE));
-    return;
-  }
+if (isStatic) {
+  event.respondWith(isScript ? networkFirst(request, STATIC_CACHE, 3000) : cacheFirst(request, STATIC_CACHE));
+  return;
+}
   if (isFeed) {
     event.respondWith(networkFirst(request, FEED_CACHE, 3000));
   }
