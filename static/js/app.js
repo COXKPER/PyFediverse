@@ -153,6 +153,20 @@ function revalidate(cacheKey, url, headers) {
     .catch(() => {});
 }
 
+function openAboutModal() {
+  const modal = document.getElementById('aboutModal');
+  if (!modal) return;
+  // Fill live instance numbers if they are loaded.
+  const set = (id, val) => { const el = document.getElementById(id); if (el && val) el.textContent = val; };
+  set('aboutUsers', document.getElementById('statUsers')?.textContent);
+  set('aboutPosts', document.getElementById('statPosts')?.textContent);
+  set('aboutDescription', document.getElementById('instanceDescription')?.textContent);
+  modal.classList.remove('hidden');
+}
+function closeAboutModal() {
+  document.getElementById('aboutModal')?.classList.add('hidden');
+}
+
 // --- Theme & Mobile Hamburger Drawer ---
 function toggleTheme() {
   document.documentElement.classList.toggle('dark');
@@ -605,6 +619,10 @@ async function navTo(view) {
   document.querySelectorAll('.nav-btn').forEach(btn => {
     btn.classList.toggle('bg-brand-500/10', btn.dataset.nav === view);
     btn.classList.toggle('text-brand-500', btn.dataset.nav === view);
+  });
+  document.querySelectorAll('.bot-nav-btn').forEach(btn => {
+    const map = { public: 'public', home: 'home', explore: 'explore', algorithms: 'algorithms', notifications: 'notifications' };
+    btn.classList.toggle('text-brand-500', map[btn.dataset.navBot] === view);
   });
 
   const titleEl = document.getElementById('viewTitle');
@@ -1375,74 +1393,127 @@ async function toggleFollow(username) {
 
 async function loadExplore(query = '') {
   const container = document.getElementById('mainContent');
+  const q = (query || '').trim();
+  // Doing an active search: run the smart resolver.
+  if (q) {
+    return smartExploreQuery(q, container);
+  }
+  // Empty query: show a unified search box + "Suggested & Active Accounts".
+  container.innerHTML = `
+    <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 shadow-sm">
+      <div class="flex items-center gap-2">
+        <i class="fa-solid fa-magnifying-glass text-brand-500"></i>
+        <input id="userSearchInput" type="text" placeholder="Search by name or keyword…"
+          class="flex-1 bg-transparent outline-none text-sm px-2"
+          onkeydown="if(event.key==='Enter')loadExplore(this.value)" />
+        <button onclick="loadExplore(document.getElementById('userSearchInput').value)"
+          class="px-4 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold shrink-0">Search</button>
+      </div>
+      <p class="text-[11px] text-slate-400 px-2 pt-2">Search by name, keyword, or full
+        <span class="font-mono">@user@domain</span> handle across the Fediverse.</p>
+    </div>`;
   try {
-    const data = await apiFetch(`/api/users/search?q=${encodeURIComponent(query)}&limit=10`);
+    const data = await apiFetch('/api/users/search?q=&limit=20');
+    const local = data.local || [];
+    container.innerHTML += `
+      <div class="px-1 pt-3 pb-1 text-xs font-semibold text-slate-500"><i class="fa-solid fa-user-plus mr-1.5 text-brand-500"></i>Suggested & Active Accounts</div>
+      <div class="text-center py-6 text-slate-400 text-sm">Loading suggested accounts…</div>`;
+    // Suggested = local users first, then recently added remote accounts.
+    const suggested = local;
+    const listHtml = suggested.length
+      ? suggested.map(u => userCardHtml(u)).join('')
+      : `<div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 text-center text-slate-400 text-sm">No accounts yet — be the first to join!</div>`;
+    container.innerHTML = container.innerHTML.replace(
+      '<div class="text-center py-6 text-slate-400 text-sm">Loading suggested accounts…</div>', listHtml);
+  } catch (e) {
+    showToast(e.message);
+  }
+  parseTwemoji(container);
+}
+
+// Smart query: handle/URL → fetch; keyword → search; always render search box.
+async function smartExploreQuery(q, container) {
+  let html = `
+    <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 shadow-sm">
+      <div class="flex items-center gap-2">
+        <i class="fa-solid fa-magnifying-glass text-brand-500"></i>
+        <input id="userSearchInput" type="text" value="${escapeHtml(q)}"
+          placeholder="Search by name, keyword, or @user@domain…"
+          class="flex-1 bg-transparent outline-none text-sm px-2"
+          onkeydown="if(event.key==='Enter')loadExplore(this.value)" />
+        <button onclick="loadExplore(document.getElementById('userSearchInput').value)"
+          class="px-4 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-semibold shrink-0">Search</button>
+      </div>
+      <p class="text-[11px] text-slate-400 px-2 pt-2">Search by name, keyword, or full
+        <span class="font-mono">@user@domain</span> handle across the Fediverse.</p>
+    </div>`;
+  container.innerHTML = html;
+
+  try {
+    // Handle or actor/post URL → resolve via ActivityPub/WebFinger.
+    if (q.startsWith('@') || /@[\w.-]+\.[a-z]{2,}/i.test(q) || /^https?:\/\//.test(q)) {
+      const handle = q.replace(/^@/, '');
+      if (/^https?:\/\//.test(q)) {
+        // Post URL on our instance → thread; remote actor URL → resolve.
+        const m = q.match(/\/posts\/(\d+)/);
+        if (m) { container.innerHTML = html; return openThread(Number(m[1])); }
+        showToast('Fetching remote account…');
+      }
+      const user = await apiFetch(`/api/users/resolve?handle=${encodeURIComponent(handle)}`);
+      container.innerHTML = html + userCardHtml(user);
+      parseTwemoji(container);
+      return;
+    }
+
+    // Plain keyword → local + federated account search.
+    const data = await apiFetch(`/api/users/search?q=${encodeURIComponent(q)}&limit=10`);
     const users = data.local || [];
     const remote = data.remote || [];
-
-    let html = `
-      <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
-        <div class="flex gap-2">
-          <input id="userSearchInput" type="text" value="${escapeHtml(query)}" placeholder="Search name, or paste user@server.tld…" class="flex-1 bg-transparent outline-none text-sm px-2" onkeydown="if(event.key==='Enter')loadExplore(this.value)" />
-          <button onclick="loadExplore(document.getElementById('userSearchInput').value)" class="px-4 py-1.5 rounded-xl bg-brand-500 text-white text-xs font-semibold">Search</button>
-        </div>
-        <p class="text-[11px] text-slate-400 px-2">Paste a full <span class="font-mono">user@server</span> handle to pull anyone in from the Fediverse.</p>
-      </div>`;
-
-    html += `
-      <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
-        <div class="text-xs font-semibold px-2"><i class="fa-solid fa-earth-americas mr-1.5 text-brand-500"></i>Federation</div>
-        <div class="flex gap-2">
-          <input id="fediHandleInput" type="text" placeholder="user@mastodon.social" class="flex-1 bg-transparent outline-none text-sm px-2" onkeydown="if(event.key==='Enter'){event.preventDefault();resolveFediHandle();}" />
-          <button onclick="resolveFediHandle()" class="px-4 py-1.5 rounded-xl bg-brand-500 text-white text-xs font-semibold">Find</button>
-        </div>
-        <p class="text-[11px] text-slate-400 px-2">Paste a full handle or actor URL. Keyword search across servers uses the <span class="font-mono">FEDERATION_SEARCH_DOMAINS</span> list in your <span class="font-mono">.env</span>.</p>
-      </div>`;
-
     if (!users.length && !remote.length) {
-      html += `<div class="text-center py-8 text-slate-400 text-sm">No users found.</div>`;
+      container.innerHTML = html + `
+        <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center text-sm text-slate-400">
+          <div class="text-3xl mb-2">🔍</div>No users found for “${escapeHtml(q)}”.
+        </div>`;
+      parseTwemoji(container);
+      return;
     }
-
     if (users.length) {
-      html += `<div class="px-1 pt-2 text-xs font-semibold text-slate-500">On this server</div>`;
-      html += users.map(u => userCardHtml(u)).join('');
+      container.innerHTML += `<div class="px-1 pt-3 pb-1 text-xs font-semibold text-slate-500">On this server</div>`;
+      container.innerHTML += users.map(u => userCardHtml(u)).join('');
     }
-
     if (remote.length) {
-      html += `<div class="px-1 pt-2 text-xs font-semibold text-slate-500">Across the Fediverse</div>`;
-      html += remote.map(r => `
+      container.innerHTML += `<div class="px-1 pt-3 pb-1 text-xs font-semibold text-slate-500">Across the Fediverse</div>`;
+      container.innerHTML += remote.map(r => `
         <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3">
-          <img src="${escapeHtml(r.avatar_url || '/static/default-avatar.svg')}" class="w-11 h-11 rounded-full object-cover" loading="lazy" />
+          ${avatarImgHtml(r.display_name || r.acct, r.avatar_url, 'w-11 h-11', '')}
           <div class="min-w-0 flex-1">
             <div class="font-bold text-sm truncate">${escapeHtml(r.display_name)}</div>
             <div class="text-xs text-slate-500 truncate">@${escapeHtml(r.acct)}</div>
             ${r.bio ? `<div class="text-xs text-slate-400 truncate mt-0.5">${escapeHtml(r.bio)}</div>` : ''}
           </div>
-          <button onclick="importRemote('${escapeHtml(r.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 text-white font-semibold shrink-0">Add</button>
+          <button onclick="importRemote('${escapeHtml(r.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold shrink-0">Follow</button>
         </div>`).join('');
     }
-
-    if (data.domains && !data.domains.length && query && !query.includes('@')) {
-      html += `<p class="text-[11px] text-slate-400 px-1">Tip: add servers to <span class="font-mono">FEDERATION_SEARCH_DOMAINS</span> to search keywords across the Fediverse.</p>`;
-    }
-
-    container.innerHTML = html;
     parseTwemoji(container);
   } catch (e) {
-    showToast(e.message);
+    container.innerHTML = html + `<div class="p-6 text-center text-rose-500 text-sm">${escapeHtml(e.message)}</div>`;
   }
 }
 
 function userCardHtml(u) {
+  const isRemote = !!u.is_remote;
+  const followBtn = isRemote
+    ? `<button onclick="event.stopPropagation(); importRemote('${escapeHtml(u.acct)}')" class="text-xs px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-semibold shrink-0">Follow</button>`
+    : `<button onclick="event.stopPropagation(); toggleFollow('${escapeHtml(u.username)}')" class="text-xs px-3 py-1.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 shrink-0">Follow</button>`;
   return `
     <div onclick="openProfile('${escapeHtml(u.username)}')" class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center gap-3 cursor-pointer hover:border-brand-500 transition">
-      <img src="${escapeHtml(u.avatar_url)}" class="w-11 h-11 rounded-full object-cover" loading="lazy" />
+      ${avatarImgHtml(u.display_name || u.username, u.avatar_url, 'w-11 h-11', '')}
       <div class="min-w-0 flex-1">
         <div class="font-bold text-sm truncate">${escapeHtml(u.display_name)}</div>
-        <div class="text-xs text-slate-500 truncate">@${escapeHtml(u.acct)}${u.is_remote ? ' <span class="text-[10px] px-1 rounded bg-brand-500/15 text-brand-500">remote</span>' : ''}</div>
+        <div class="text-xs text-slate-500 truncate">@${escapeHtml(u.acct)}${isRemote ? ' <span class="text-[10px] px-1 rounded bg-brand-500/15 text-brand-500">remote</span>' : ''}</div>
         ${u.bio ? `<div class="text-xs text-slate-400 truncate mt-0.5">${escapeHtml(u.bio)}</div>` : ''}
       </div>
-      <span class="text-xs text-brand-500 font-semibold">View →</span>
+      ${followBtn}
     </div>`;
 }
 
@@ -1758,8 +1829,8 @@ async function submitPasswordChange(e) {
 }
 
 async function resolveFediHandle() {
-  const input = document.getElementById('fediHandleInput');
-  const handle = input.value.trim();
+  const input = document.getElementById('fediHandleInput') || document.getElementById('userSearchInput');
+  const handle = input ? input.value.trim() : '';
   if (!handle) return showToast('Enter user@server.tld');
   showToast('Looking up…');
   try {

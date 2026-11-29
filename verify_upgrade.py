@@ -97,6 +97,18 @@ def main() -> int:
         assert "Bookmarks" in html and "loadBookmarks" in js
         assert "toggleWebPushSetting" in js and "push" in sw
 
+        # Mobile layout: bottom nav, unified explore search, About modal, FAB/nav clearance.
+        assert 'id="bottomNav"' in html and "bot-nav-btn" in js
+        assert 'data-nav-bot' in html
+        assert 'lg:hidden' in html, "bottom nav hidden on desktop"
+        assert 'id="aboutModal"' in html and "openAboutModal" in js
+        assert "pb-28 lg:pb-6" in html, "bottom padding for nav/FAB clearance"
+        assert "bottom-24 lg:bottom-20" in html, "FAB above nav on mobile"
+        assert "FEDERATION_SEARCH_DOMAINS" not in js, "backend config detail leaked to UI"
+        assert "Suggested & Active Accounts" in js, "suggested accounts default view"
+        assert "Search by name, keyword, or full" in js, "clean unified search copy"
+        assert "fediHandleInput" not in js.split("resolveFediHandle")[0], "no standalone federation input"
+
     print("OK scope/bookmarks/mutes/stories/soft-DM replies/push-CRUD + frontend wiring")
     return 0
 

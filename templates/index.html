@@ -68,6 +68,9 @@
       <span>{{ sitename }}</span>
     </a>
     <div class="flex items-center gap-2">
+      <button onclick="openAboutModal()" class="lg:hidden p-2 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-900" title="About this server">
+        <i class="fa-solid fa-circle-info"></i>
+      </button>
       <button onclick="toggleTheme()" class="p-2 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-900" title="Toggle theme">
         <i class="fa-solid fa-circle-half-stroke"></i>
       </button>
@@ -81,7 +84,7 @@
   <!-- Mobile Drawer Backdrop -->
   <div id="mobileDrawerBackdrop" onclick="toggleMobileMenu(false)" class="hidden fixed inset-0 z-40 bg-black/70 lg:hidden"></div>
 
-  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-4 grid grid-cols-1 lg:grid-cols-12 gap-6">
+  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-4 pb-28 lg:pb-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
 
     <!-- Left Sidebar (also acts as mobile hamburger drawer) -->
     <aside id="sidebarDrawer" class="hidden lg:block fixed lg:static inset-y-0 left-0 z-50 w-72 lg:w-auto lg:col-span-3 p-4 lg:p-0 bg-[#ffffff] dark:bg-[#000000] lg:bg-transparent overflow-y-auto">
@@ -219,8 +222,10 @@
       </div>
     </main>
 
-    <!-- Right Sidebar (Server Instance Info & Description) -->
-    <aside class="lg:col-span-3 space-y-4">
+    <!-- Right Sidebar (Server Instance Info & Description). On mobile this whole
+         column is hidden from the main flow; the same data lives in the About modal
+         (opened from the mobile header / bottom nav). -->
+    <aside class="lg:col-span-3 space-y-4 hidden lg:block">
       <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 p-4 shadow-sm space-y-3">
         <div class="flex items-center gap-2.5">
           <div class="w-9 h-9 rounded-xl bg-brand-500/15 text-brand-500 flex items-center justify-center">
@@ -506,7 +511,7 @@
   </div>
 
   <!-- Compose FAB -->
-  <button id="composeFab" onclick="openComposer()" class="auth-only hidden fixed bottom-20 right-5 z-40 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-600 text-white shadow-lg flex items-center justify-center text-xl transition" title="New post" aria-label="New post">
+  <button id="composeFab" onclick="openComposer()" class="auth-only hidden fixed bottom-24 lg:bottom-20 right-5 z-40 w-14 h-14 rounded-full bg-brand-500 hover:bg-brand-600 text-white shadow-lg flex items-center justify-center text-xl transition" title="New post" aria-label="New post">
     <i class="fa-solid fa-plus"></i>
   </button>
 
@@ -574,6 +579,42 @@
     </div>
   </div>
 
+  <!-- About Modal (instance info for mobile, where the right sidebar is hidden) -->
+  <div id="aboutModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this)closeAboutModal()">
+    <div class="bg-[#ffffff] dark:bg-[#000000] rounded-2xl border border-neutral-200 dark:border-neutral-800 max-w-md w-full p-6 shadow-xl fade-in">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold"><i class="fa-solid fa-server mr-2 text-brand-500"></i>{{ sitename }}</h2>
+        <button onclick="closeAboutModal()" class="text-neutral-400 hover:text-neutral-200 text-xl"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <p class="text-xs text-neutral-500 font-mono mb-2">{{ domain }}</p>
+      <p class="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+        <span id="aboutDescription">{{ site_description }}</span>
+      </p>
+      <div class="grid grid-cols-2 gap-2 my-4 text-center">
+        <div class="p-3 rounded-xl bg-neutral-100 dark:bg-neutral-900">
+          <div id="aboutUsers" class="font-bold text-lg">-</div>
+          <div class="text-[11px] text-neutral-500"><i class="fa-solid fa-users mr-1"></i>Users</div>
+        </div>
+        <div class="p-3 rounded-xl bg-neutral-100 dark:bg-neutral-900">
+          <div id="aboutPosts" class="font-bold text-lg">-</div>
+          <div class="text-[11px] text-neutral-500"><i class="fa-solid fa-message mr-1"></i>Posts</div>
+        </div>
+      </div>
+      <h3 class="text-sm font-bold mb-2"><i class="fa-solid fa-circle-info text-brand-500 mr-1.5"></i>Server Features</h3>
+      <ul class="text-xs text-neutral-500 dark:text-neutral-400 space-y-1.5 mb-4">
+        <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Twemoji &amp; FontAwesome UI</li>
+        <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Avatar &amp; Banner image uploads</li>
+        <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>Post &amp; user moderation reports</li>
+        <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>WebFinger &amp; NodeInfo 2.0</li>
+        <li><i class="fa-solid fa-check text-emerald-500 mr-1.5"></i>ActivityPub • 3-day image cache proxy</li>
+      </ul>
+      <div class="flex flex-wrap gap-2">
+        <a href="/api/instance" target="_blank" rel="noopener" class="flex-1 text-center py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold hover:bg-neutral-100 dark:hover:bg-neutral-900">API Docs</a>
+        <button onclick="navTo('explore'); closeAboutModal();" class="flex-1 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 text-xs font-semibold hover:bg-neutral-100 dark:hover:bg-neutral-900">Server Rules</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Lightbox (full-screen media) -->
   <div id="lightbox" class="hidden fixed inset-0 z-[60] bg-black/90 backdrop-blur-sm flex items-center justify-center p-4" onclick="if(event.target===this)closeLightbox()">
     <button onclick="closeLightbox()" class="fixed top-4 right-4 text-white/70 hover:text-white text-2xl" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
@@ -623,8 +664,26 @@
     </div>
   </div>
 
+  <!-- Bottom Navigation (mobile only) -->
+  <nav id="bottomNav" class="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-[#ffffff]/95 dark:bg-[#000000]/95 backdrop-blur border-t border-neutral-200 dark:border-neutral-800">
+    <div class="max-w-7xl mx-auto grid grid-cols-4 gap-1 px-2 py-1.5">
+      <button onclick="navTo('public')" data-nav-bot="public" class="bot-nav-btn flex flex-col items-center gap-0.5 py-1.5 rounded-xl text-[10px] text-neutral-400 hover:text-brand-500 transition">
+        <i class="fa-solid fa-house text-lg"></i><span>Home</span>
+      </button>
+      <button onclick="navTo('explore');" data-nav-bot="explore" class="bot-nav-btn flex flex-col items-center gap-0.5 py-1.5 rounded-xl text-[10px] text-neutral-400 hover:text-brand-500 transition">
+        <i class="fa-solid fa-magnifying-glass text-lg"></i><span>Explore</span>
+      </button>
+      <button onclick="navTo('algorithms');" data-nav-bot="algorithms" class="bot-nav-btn flex flex-col items-center gap-0.5 py-1.5 rounded-xl text-[10px] text-neutral-400 hover:text-brand-500 transition">
+        <i class="fa-solid fa-code text-lg"></i><span>Algorithms</span>
+      </button>
+      <button onclick="navTo('notifications');" data-nav-bot="notifications" class="bot-nav-btn auth-only hidden flex flex-col items-center gap-0.5 py-1.5 rounded-xl text-[10px] text-neutral-400 hover:text-brand-500 transition">
+        <i class="fa-solid fa-bell text-lg"></i><span>Alerts</span>
+      </button>
+    </div>
+  </nav>
+
   <!-- Toast -->
-  <div id="toast" class="hidden fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-black text-sm font-medium shadow-lg"></div>
+  <div id="toast" class="hidden fixed bottom-24 lg:bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-black text-sm font-medium shadow-lg"></div>
 
   <script src="/static/js/app.js?v=20260739"></script>
   <script>

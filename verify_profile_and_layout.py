@@ -63,7 +63,8 @@ def main() -> int:
     assert "settingsFederation" not in html, "federation must leave Settings"
     assert "settingsAdminTabBtn" not in html, "Site tab must leave Settings"
     assert "settingsAdmin" not in html, "Site colours must leave Settings"
-    assert 'id="fediHandleInput"' in js, "federation lookup belongs to the Search view"
+    assert 'id="userSearchInput"' in js and 'id="globalSearchInput"' in html, "unified smart search present"
+    assert "fediHandleInput" not in js or 'id="userSearchInput"' in js, "redundant federation inputs removed"
     assert "Site Colours" in js, "Site colours belong to the Admin Panel"
     assert "renderBoostCard" in js and "data.boosted" in js
 
