@@ -16,6 +16,7 @@ MIME_MAP = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
     ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
     ".ico": "image/x-icon", ".avif": "image/avif",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/mp4",
 }
 
 _SAFE_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"}
@@ -24,6 +25,8 @@ _SAFE_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy":
 def _safe_type(content_type: str) -> str:
     """SVG (and anything unrecognised) is scriptable in-origin, so serve it as bytes."""
     if content_type.startswith("image/") and "svg" not in content_type:
+        return content_type
+    if content_type.startswith("video/"):
         return content_type
     return "application/octet-stream"
 
@@ -77,8 +80,8 @@ async def proxy_image(url: str):
         raise HTTPException(502, "Failed to fetch remote image")
 
     ct = resp.headers.get("content-type", "application/octet-stream")
-    if not ct.startswith("image/"):
-        raise HTTPException(400, "URL does not point to an image")
+    if not ct.startswith("image/") and not ct.startswith("video/"):
+        raise HTTPException(400, "URL does not point to an image or video")
 
     cached.write_bytes(resp.content)
     return Response(

@@ -611,9 +611,9 @@
 
       <div class="mt-3 pt-3 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
-          <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Attach image">
+          <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Attach image or video">
             <i class="fa-regular fa-image"></i>
-            <input id="mediaFile" type="file" accept="image/*" class="hidden" onchange="handleMediaUpload(this)" />
+            <input id="mediaFile" type="file" accept="image/*,video/*" class="hidden" onchange="handleMediaUpload(this)" />
           </label>
           <button type="button" onclick="toggleEmojiPicker()" class="p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-600 dark:text-neutral-300" title="Insert emoji">
             <i class="fa-regular fa-face-smile"></i>
@@ -759,7 +759,7 @@
   <!-- Toast -->
   <div id="toast" class="hidden fixed bottom-24 lg:bottom-5 right-5 z-50 max-w-xs px-4 py-2.5 rounded-xl text-neutral-100 text-sm font-medium shadow-lg"></div>
 
-  <script src="/static/js/app.js?v=20261129f"></script>
+  <script src="/static/js/app.js?v=20261130a"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));

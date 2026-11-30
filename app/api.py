@@ -612,6 +612,8 @@ async def update_me(req: ProfileUpdateReq, current_user: User = Depends(get_curr
 
 # SVG is deliberately absent: it is served from this origin and can carry script.
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
+MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 
 
 def _save_upload(file: UploadFile, data: bytes, max_mb: int = 10) -> str:
@@ -753,21 +755,30 @@ async def upload_media(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(400, "Only image uploads are supported")
+    ct = file.content_type or ""
+    is_video = ct.startswith("video/")
+    if not ct.startswith("image/") and not is_video:
+        raise HTTPException(400, "Only image or video uploads are supported")
     data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(400, "Image too large (max 10 MB)")
+    max_mb = 50 if is_video else 10
+    if len(data) > max_mb * 1024 * 1024:
+        raise HTTPException(400, f"File too large (max {max_mb} MB)")
 
     os.makedirs(UPLOAD_DIR, exist_ok=True)
-    ext = Path(file.filename or "img.png").suffix.lower() or ".png"
-    if ext not in IMAGE_EXTS:
-        ext = ".png"
+    ext = Path(file.filename or ("vid.mp4" if is_video else "img.png")).suffix.lower()
+    if is_video:
+        if ext not in VIDEO_EXTS:
+            ext = ".mp4"
+        kind = "video"
+    else:
+        if ext not in IMAGE_EXTS:
+            ext = ".png"
+        kind = "image"
     fname = f"{uuid.uuid4().hex}{ext}"
     Path(UPLOAD_DIR, fname).write_bytes(data)
 
     url = f"/static/uploads/{fname}"
-    media = Media(url=url, media_type="image", alt_text=alt_text[:512])
+    media = Media(url=url, media_type=kind, alt_text=alt_text[:512])
     db.add(media)
     await db.commit()
     await db.refresh(media)

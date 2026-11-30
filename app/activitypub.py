@@ -12,11 +12,12 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select, func
+from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import DOMAIN, FEDIWEB, SITENAME, SITE_DESCRIPTION
 from app.database import get_db
-from app.models import BlockedDomain, Boost, Follow, Like, Notification, Post, Story, User
+from app.models import BlockedDomain, Boost, Follow, Like, Media, Notification, Post, Story, User
 from app.netguard import ensure_public_url, safe_get
 
 router = APIRouter(tags=["activitypub"])
@@ -330,7 +331,8 @@ async def deliver_create(db, author: User, post: Post):
     (and to a remote parent author's inbox when this is a reply). This is what
     makes local posts (and replies) appear on remote servers like Mastodon."""
     actor_id = f"{FEDIWEB}/users/{author.username}"
-    note = note_json(post, author, await reply_target_ap_id(db, post))
+    media = (await db.execute(select(Media).where(Media.post_id == post.id))).scalars().all()
+    note = note_json(post, author, await reply_target_ap_id(db, post), media)
     create = {
         "@context": [
             "https://www.w3.org/ns/activitystreams",
@@ -460,7 +462,7 @@ def actor_json(user: User) -> dict:
     return data
 
 
-def note_json(post: Post, author: User, in_reply_to: str = "") -> dict:
+def note_json(post: Post, author: User, in_reply_to: str = "", media: list = None) -> dict:
     note_id = post.ap_id or f"{FEDIWEB}/posts/{post.id}"
     actor_id = f"{FEDIWEB}/users/{author.username}"
     to = ["https://www.w3.org/ns/activitystreams#Public"] if post.visibility == "public" else [f"{actor_id}/followers"]
@@ -475,6 +477,28 @@ def note_json(post: Post, author: User, in_reply_to: str = "") -> dict:
         "cc": cc,
         "url": f"{FEDIWEB}/posts/{post.id}",
     }
+    # Uploads travel as AP Documents so Mastodon/GoToSocial render the images.
+    _EXT_MIME = {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
+        ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/mp4",
+    }
+    attachments = []
+    for m in (media or []):
+        url = m.url if m.url.startswith("http") else f"{FEDIWEB}{m.url}"
+        ext = m.url.rsplit(".", 1)[-1].lower() if "." in m.url else ""
+        if m.media_type == "video":
+            mime = _EXT_MIME.get(f".{ext}", "video/mp4")
+        else:
+            mime = _EXT_MIME.get(f".{ext}", "image/jpeg")
+        attachments.append({
+            "type": "Document",
+            "mediaType": mime,
+            "url": url,
+            "name": m.alt_text or "",
+        })
+    if attachments:
+        obj["attachment"] = attachments
     if post.content_warning:
         obj["summary"] = post.content_warning
         obj["sensitive"] = True
@@ -701,7 +725,10 @@ async def get_outbox(username: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(404, "User not found")
     posts = (
         await db.execute(
-            select(Post).where(Post.author_id == user.id, Post.visibility == "public").order_by(Post.created_at.desc()).limit(20)
+            select(Post)
+            .options(selectinload(Post.media))
+            .where(Post.author_id == user.id, Post.visibility == "public")
+            .order_by(Post.created_at.desc()).limit(20)
         )
     ).scalars().all()
     items = [
@@ -711,7 +738,7 @@ async def get_outbox(username: str, db: AsyncSession = Depends(get_db)):
             "actor": f"{FEDIWEB}/users/{user.username}",
             "published": p.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "to": ["https://www.w3.org/ns/activitystreams#Public"],
-            "object": note_json(p, user, await reply_target_ap_id(db, p)),
+            "object": note_json(p, user, await reply_target_ap_id(db, p), p.media),
         }
         for p in posts
     ]
@@ -1088,6 +1115,7 @@ async def _ingest_remote_note(db, local_user: User, note: dict, activity: dict):
     content = plain_text(note.get("content") or "")
     if content:
         content = content[:5000]
+    added_media = False
     # map inReplyTo to a local post if we have it
     in_reply_id = None
     in_reply = note.get("inReplyTo") or ""
@@ -1114,6 +1142,28 @@ async def _ingest_remote_note(db, local_user: User, note: dict, activity: dict):
     db.add(post)
     await db.commit()
     await db.refresh(post)
+    # Inbound images/videos: store the note's attachments as Media rows so they
+    # render in the feed like local uploads. URLs stay remote; the image proxy
+    # fetches and caches them on first view.
+    for att in (note.get("attachment") or []):
+        if not isinstance(att, dict):
+            continue
+        url = att.get("url") or ""
+        if isinstance(url, list):
+            # Some peers ship multiple representations; prefer an image one.
+            preferred = [x for x in url if isinstance(x, dict) and str(x.get("mediaType", "")).startswith("image/")]
+            fallback = [x for x in url if isinstance(x, dict)]
+            if preferred or fallback:
+                url = (preferred or fallback)[0].get("url", "")
+        if not isinstance(url, str) or not url:
+            continue
+        mtype = str(att.get("mediaType") or "")
+        kind = "video" if mtype.startswith("video/") else ("audio" if mtype.startswith("audio/") else "image")
+        db.add(Media(post_id=post.id, url=url[:512], media_type=kind,
+                     alt_text=str(att.get("name") or "")[:512]))
+        added_media = True
+    if added_media:
+        await db.commit()
     # Notify the author of the parent post (if local and the reply is to our user's post)
     if in_reply_id:
         parent = (await db.execute(select(Post).where(Post.id == in_reply_id))).scalar_one_or_none()

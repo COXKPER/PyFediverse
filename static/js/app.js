@@ -1322,9 +1322,9 @@ function inlineReplyComposerHtml(postId, username) {
     <div id="inlineReplyMediaPreview" class="flex flex-wrap gap-2 mb-2"></div>
     <div class="flex items-center justify-between gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
       <div class="flex items-center gap-1.5">
-        <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-500" title="Attach image">
+        <label class="cursor-pointer p-2 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-sm text-neutral-500" title="Attach image or video">
           <i class="fa-regular fa-image"></i>
-          <input id="inlineReplyMediaFile" type="file" accept="image/*" class="hidden" onchange="handleInlineReplyMedia(this)" />
+          <input id="inlineReplyMediaFile" type="file" accept="image/*,video/*" class="hidden" onchange="handleInlineReplyMedia(this)" />
         </label>
         <button type="button" onclick="document.getElementById('inlineReplyCwWrap').classList.toggle('hidden')" class="px-2.5 py-1.5 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold text-neutral-500" title="Content Warning">
           <i class="fa-solid fa-triangle-exclamation mr-1"></i>CW
@@ -1353,10 +1353,10 @@ function handleInlineReplyMedia(input) {
     .then(media => {
       inlineReplyMedia.push(media);
       document.getElementById('inlineReplyMediaPreview').innerHTML = inlineReplyMedia.map((m, i) =>
-        `<div class="relative"><img src="${escapeHtml(m.url)}" class="w-16 h-16 object-cover rounded-xl border border-neutral-200 dark:border-neutral-800" />
+        `<div class="relative">${mediaThumbnailHtml(m)}
           <button onclick="removeSelectedMedia(${i})" class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-xs">×</button></div>`
       ).join('');
-      showToast('Image attached 🖼️');
+      showToast(media.media_type === 'video' ? 'Video attached 🎬' : 'Image attached 🖼️');
     })
     .catch(e => showToast(e.message));
   input.value = '';
@@ -1364,7 +1364,7 @@ function handleInlineReplyMedia(input) {
 function removeSelectedMedia(i) {
   inlineReplyMedia.splice(i, 1);
   document.getElementById('inlineReplyMediaPreview').innerHTML = inlineReplyMedia.map((m, idx) =>
-    `<div class="relative"><img src="${escapeHtml(m.url)}" class="w-16 h-16 object-cover rounded-xl border border-neutral-200 dark:border-neutral-800" />
+    `<div class="relative">${mediaThumbnailHtml(m)}
       <button onclick="removeSelectedMedia(${idx})" class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-xs">×</button></div>`
   ).join('');
 }
@@ -1391,6 +1391,14 @@ async function submitInlineReply(postId) {
 }
 
 // --- Media Upload ---
+function mediaThumbnailHtml(m) {
+  const url = escapeHtml(m.url);
+  if (m.media_type === 'video') {
+    return `<video src="${url}" class="w-16 h-16 object-cover rounded-xl border border-neutral-200 dark:border-neutral-800" muted playsinline preload="metadata"></video>`;
+  }
+  return `<img src="${url}" class="w-16 h-16 object-cover rounded-xl border border-neutral-200 dark:border-neutral-800" />`;
+}
+
 async function handleMediaUpload(input) {
   const file = input.files[0];
   if (!file) return;
@@ -1400,7 +1408,7 @@ async function handleMediaUpload(input) {
     const media = await apiFetch('/api/media/upload', { method: 'POST', body: fd });
     uploadedMedia.push(media);
     renderMediaPreview();
-    showToast('Image attached 🖼️');
+    showToast(media.media_type === 'video' ? 'Video attached 🎬' : 'Image attached 🖼️');
   } catch (e) {
     showToast(e.message);
   }
@@ -1411,7 +1419,7 @@ function renderMediaPreview() {
   const el = document.getElementById('mediaPreview');
   el.innerHTML = uploadedMedia.map((m, idx) => `
     <div class="relative">
-      <img src="${escapeHtml(m.url)}" class="w-20 h-20 object-cover rounded-xl border border-slate-300 dark:border-slate-700" />
+      ${mediaThumbnailHtml(m)}
       <button onclick="removeMedia(${idx})" class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-500 text-white text-xs">✕</button>
     </div>
   `).join('');
